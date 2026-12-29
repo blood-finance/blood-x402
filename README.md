@@ -9,6 +9,17 @@
 | **`x402_core`** | **`caps: []` (zero host caps, zero FFI)** | EIP-712 domain & struct hashing, EIP-3009 USDC `TransferWithAuthorization` signing (RFC 6979 low-S, exact `HALF_N`, strict `v ∈ {27, 28}`) & `ecrecover`, x402 v1 camelCase JSON + Base64 header codecs, and `TrustedAssetPolicy` validation |
 | **`x402_http`** | **`caps: []` (service-injected, zero FFI)** | Server-side `402 Payment Required` paywall middleware (`serve_paywalled`), swappable `Facilitator`, `HttpTransport`, and `OfflineSigner` Blood services, and per-request spend-capped agent client (`fetch_with_x402` returning `FetchOutcome`). Callers provide their own host transport/clock layers at the application root. |
 
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | `x402_core`: `caps: []` · `x402_http`: `caps: []` (service-injected, zero FFI) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 17/17 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (7,952–14,556 cases / 1,195–1,204 edges observed across runs) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **88.60%** (171/193 killed, **0 unviable**, **100%** on `x402-http` & `u256.blood`) |
+| **Golden Vectors** | **16/16** independent `eth-account` / arbitrary-precision Python secp256k1 + RFC 6979 low-S vectors |
+| **Native `-O3` Speed** | `header_roundtrip`: **618.9 ns** (~1.62M/s) · `sign_eip3009`: **784.3 µs** (~1,275 pure-Blood sigs/s, quiet M-series) |
+
 ## Security & Protocol Properties
 
 - **Zero host capabilities & signer separation:** Both `x402_core` and `x402_http` declare `caps: []` and zero FFI; `fetch_with_x402` accepts an `OfflineSigner` service rather than raw private keys. Callers supply trustworthy timestamps (`now_unix`) and fresh, unpredictable 32-byte nonces.
