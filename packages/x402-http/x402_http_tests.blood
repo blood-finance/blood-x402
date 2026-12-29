@@ -1,0 +1,80 @@
+namespace x402_http
+
+priv fn test_policy(price_atomic: str) -> PaywallPolicy {
+    PaywallPolicy {
+        requirements: x402_core.PaymentRequirements {
+            scheme: "exact",
+            network: "base",
+            max_amount_required: price_atomic.clone(),
+            resource: "https://api.blood-finance.dev/v1/alpha",
+            description: "Paid market feed",
+            pay_to: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            max_timeout_seconds: 120,
+            asset_name: "USD Coin",
+            asset_version: "2",
+            chain_id: 8453,
+        }
+    }
+}
+
+priv layer MockPaywalledApi(price_atomic: str): HttpTransport needs { Facilitator } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        let policy: PaywallPolicy = test_policy(price_atomic)
+        serve_paywalled(req, policy, 1_750_000_000) { payer =>
+            HttpResponse {
+                status: 200u16,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+                body: "{\"ok\":true,\"payer\":\"${payer.to_hex()}\"}",
+            }
+        }
+    }
+}
+
+priv fn hardhat_key_0() -> [u8; 32] fails { std.Malformed } {
+    let raw: Vec<u8> = std.enc.hex_decode_vec("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+test "end-to-end 402 -> offline EIP-3009 sign -> verify & settle -> 200 OK" {
+    let key: [u8; 32] = hardhat_key_0()?
+    let nonce: [u8; 32] = [0x42u8; 32]
+    let cfg: AgentClientConfig = AgentClientConfig {
+        max_amount_atomic: 50_000, // $0.05 USDC max spend
+        allowed_network: "base",
+    }
+    let req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.blood-finance.dev/v1/alpha",
+        headers: [],
+        body: "",
+    }
+    provide { Facilitator.LocalVerifier, MockPaywalledApi("10000") } {
+        let resp: HttpResponse = fetch_with_x402(req, cfg, key, 1_750_000_000, nonce)?
+        assert resp.status == 200u16
+        assert resp.body.contains("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
+        assert resp.header_value(x402_core.HEADER_X_PAYMENT_RESPONSE).is_some()
+    }
+}
+
+test "autonomous agent refuses rogue 402 server exceeding max_amount_atomic" {
+    let key: [u8; 32] = hardhat_key_0()?
+    let nonce: [u8; 32] = [0x99u8; 32]
+    let cfg: AgentClientConfig = AgentClientConfig {
+        max_amount_atomic: 50_000, // $0.05 cap
+        allowed_network: "base",
+    }
+    let req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.blood-finance.dev/v1/alpha",
+        headers: [],
+        body: "",
+    }
+    // Rogue server demands $10,000 USDC (10,000,000,000 atomic units).
+    provide { Facilitator.LocalVerifier, MockPaywalledApi("10000000000") } {
+        let res: Result<HttpResponse, HttpError> = try fetch_with_x402(req, cfg, key, 1_750_000_000, nonce)
+        assert res == .Err(HttpError.Core(x402_core.Error.SpendLimitExceeded))
+    }
+}

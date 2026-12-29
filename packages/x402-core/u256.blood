@@ -1,0 +1,389 @@
+namespace x402_core
+
+/// Fixed 256-bit unsigned integer stored as 4 little-endian `u64` limbs (`d[0]` = LSB, `d[3]` = MSB).
+/// Pure `caps: []`, zero heap allocation, zero FFI.
+@derive(Copy, Eq, Hash)
+pub struct U256 {
+    pub d: [u64; 4]
+}
+
+pub const U256_ZERO: U256 = U256 { d: [0, 0, 0, 0] }
+pub const U256_ONE: U256 = U256 { d: [1, 0, 0, 0] }
+
+/// secp256k1 prime field modulus p = 2^256 - 2^32 - 977.
+pub const SECP256K1_P: U256 = U256 {
+    d: [
+        0xFFFF_FFFE_FFFF_FC2Fu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+}
+
+/// secp256k1 curve order n.
+pub const SECP256K1_N: U256 = U256 {
+    d: [
+        0xBFD2_5E8C_D036_4141u64,
+        0xBAAE_DCE6_AF48_A03Bu64,
+        0xFFFF_FFFF_FFFF_FFFEu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+}
+
+/// Half curve order floor(n / 2) for EIP-2 canonical low-S enforcement.
+pub const SECP256K1_HALF_N: U256 = U256 {
+    d: [
+        0x5FE9_2F46_681B_20A0u64,
+        0x5D57_6E73_57A4_501Du64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0x7FFF_FFFF_FFFF_FFFFu64,
+    ]
+}
+
+/// p - 2 for Fermat field inversion mod p.
+priv const SECP256K1_P_MINUS_2: U256 = U256 {
+    d: [
+        0xFFFF_FFFE_FFFF_FC2Du64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+}
+
+/// (p + 1) / 4 for square root mod p (since p ≡ 3 mod 4).
+priv const SECP256K1_P_PLUS_1_DIV_4: U256 = U256 {
+    d: [
+        0xFFFF_FFFF_BFFF_FF0Cu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0x3FFF_FFFF_FFFF_FFFFu64,
+    ]
+}
+
+/// n - 2 for Fermat scalar inversion mod n.
+priv const SECP256K1_N_MINUS_2: U256 = U256 {
+    d: [
+        0xBFD2_5E8C_D036_413Fu64,
+        0xBAAE_DCE6_AF48_A03Bu64,
+        0xFFFF_FFFF_FFFF_FFFEu64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ]
+}
+
+pub fn U256.from_u64(v: u64) -> U256 {
+    U256 { d: [v, 0, 0, 0] }
+}
+
+pub fn U256.is_zero(a: U256) -> bool {
+    (a.d[0] | a.d[1] | a.d[2] | a.d[3]) == 0
+}
+
+pub fn U256.is_odd(a: U256) -> bool {
+    (a.d[0] & 1) == 1
+}
+
+pub fn U256.bit(a: U256, idx: u64) -> bool {
+    if idx >= 256 {
+        return false
+    }
+    let limb: u64 = idx / 64
+    let sh: u64 = idx % 64
+    ((a.d[limb] >> sh) & 1) == 1
+}
+
+pub fn U256.cmp_u256(a: U256, b: U256) -> Ordering {
+    let i: u64 = 4
+    while i > 0 {
+        i -= 1
+        if a.d[i] < b.d[i] { return Ordering.Less }
+        if a.d[i] > b.d[i] { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+pub fn U256.gte(a: U256, b: U256) -> bool {
+    !(U256.cmp_u256(a, b) is .Less)
+}
+
+pub fn U256.gt(a: U256, b: U256) -> bool {
+    U256.cmp_u256(a, b) is .Greater
+}
+
+pub fn U256.lt(a: U256, b: U256) -> bool {
+    U256.cmp_u256(a, b) is .Less
+}
+
+pub fn U256.from_be_bytes(bytes: [u8]) -> U256 fails { Error } {
+    if bytes.len() != 32 {
+        fail Error.InvalidLength
+    }
+    let d3: u64 = load_be_u64(bytes, 0)
+    let d2: u64 = load_be_u64(bytes, 8)
+    let d1: u64 = load_be_u64(bytes, 16)
+    let d0: u64 = load_be_u64(bytes, 24)
+    U256 { d: [d0, d1, d2, d3] }
+}
+
+pub fn U256.to_be_bytes(a: U256) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    store_be_u64(mut out, 0, a.d[3])
+    store_be_u64(mut out, 8, a.d[2])
+    store_be_u64(mut out, 16, a.d[1])
+    store_be_u64(mut out, 24, a.d[0])
+    out
+}
+
+priv fn load_be_u64(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56)
+        | (b[at + 1].to_u64() << 48)
+        | (b[at + 2].to_u64() << 40)
+        | (b[at + 3].to_u64() << 32)
+        | (b[at + 4].to_u64() << 24)
+        | (b[at + 5].to_u64() << 16)
+        | (b[at + 6].to_u64() << 8)
+        | b[at + 7].to_u64()
+}
+
+priv fn store_be_u64(mut out: [u8; 32], at: u64, v: u64) {
+    out[at] = ((v >> 56) & 0xFF).to_u8()
+    out[at + 1] = ((v >> 48) & 0xFF).to_u8()
+    out[at + 2] = ((v >> 40) & 0xFF).to_u8()
+    out[at + 3] = ((v >> 32) & 0xFF).to_u8()
+    out[at + 4] = ((v >> 24) & 0xFF).to_u8()
+    out[at + 5] = ((v >> 16) & 0xFF).to_u8()
+    out[at + 6] = ((v >> 8) & 0xFF).to_u8()
+    out[at + 7] = (v & 0xFF).to_u8()
+}
+
+/// Returns `(a + b, carry)` for two 256-bit integers.
+priv fn add_raw(a: U256, b: U256) -> (U256, u64) {
+    let r: [u64; 4] = [0, 0, 0, 0]
+    let carry: u64 = 0
+    for i in 0..4 {
+        let s1: u64 = a.d[i].wrapping_add(b.d[i])
+        let c1: u64 = if s1 < a.d[i] { 1 } else { 0 }
+        let s2: u64 = s1.wrapping_add(carry)
+        let c2: u64 = if s2 < s1 { 1 } else { 0 }
+        r[i] = s2
+        carry = c1 + c2
+    }
+    (U256 { d: r }, carry)
+}
+
+/// Returns `(a - b, borrow)` for two 256-bit integers.
+priv fn sub_raw(a: U256, b: U256) -> (U256, u64) {
+    let r: [u64; 4] = [0, 0, 0, 0]
+    let borrow: u64 = 0
+    for i in 0..4 {
+        let d1: u64 = a.d[i].wrapping_sub(b.d[i])
+        let b1: u64 = if a.d[i] < b.d[i] { 1 } else { 0 }
+        let d2: u64 = d1.wrapping_sub(borrow)
+        let b2: u64 = if d1 < borrow { 1 } else { 0 }
+        r[i] = d2
+        borrow = b1 + b2
+    }
+    (U256 { d: r }, borrow)
+}
+
+/// Exact 64x64 -> 128-bit unsigned multiplication returning `(lo, hi)`.
+priv fn mul64_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask: u64 = 0xFFFF_FFFFu64
+    let a0: u64 = a & mask
+    let a1: u64 = a >> 32
+    let b0: u64 = b & mask
+    let b1: u64 = b >> 32
+
+    let p00: u64 = a0 * b0
+    let p01: u64 = a0 * b1
+    let p10: u64 = a1 * b0
+    let p11: u64 = a1 * b1
+
+    let mid1: u64 = (p00 >> 32) + (p01 & mask) + (p10 & mask)
+    let lo: u64 = (p00 & mask) | ((mid1 & mask) << 32)
+    let hi: u64 = p11 + (p01 >> 32) + (p10 >> 32) + (mid1 >> 32)
+    (lo, hi)
+}
+
+/// Full 256x256 -> 512-bit product stored as 8 little-endian `u64` limbs.
+priv fn mul_wide(a: U256, b: U256) -> [u64; 8] {
+    let out: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let (lo, hi) = mul64_wide(a.d[i], b.d[j])
+            let s1: u64 = out[i + j].wrapping_add(lo)
+            let c1: u64 = if s1 < out[i + j] { 1 } else { 0 }
+            let s2: u64 = s1.wrapping_add(carry)
+            let c2: u64 = if s2 < s1 { 1 } else { 0 }
+            out[i + j] = s2
+            carry = hi + c1 + c2
+        }
+        out[i + 4] = out[i + 4].wrapping_add(carry)
+    }
+    out
+}
+
+/// Modular addition `(a + b) mod m` assuming `a < m` and `b < m`.
+pub fn mod_add(a: U256, b: U256, m: U256) -> U256 {
+    let (s, carry) = add_raw(a, b)
+    if carry != 0 || U256.gte(s, m) {
+        let (r, _) = sub_raw(s, m)
+        r
+    } else {
+        s
+    }
+}
+
+/// Modular subtraction `(a - b) mod m` assuming `a < m` and `b < m`.
+pub fn mod_sub(a: U256, b: U256, m: U256) -> U256 {
+    let (d, borrow) = sub_raw(a, b)
+    if borrow != 0 {
+        let (r, _) = add_raw(d, m)
+        r
+    } else {
+        d
+    }
+}
+
+/// Fast reduction of a 512-bit product modulo secp256k1 prime `p = 2^256 - 0x1000003D1`.
+pub fn fe_mul(a: U256, b: U256) -> U256 {
+    let prod: [u64; 8] = mul_wide(a, b)
+    // Fold upper 256 bits using 2^256 ≡ 0x1000003D1 (mod p).
+    let k: u64 = 0x1_0000_03D1u64
+    let t: [u64; 5] = [prod[0], prod[1], prod[2], prod[3], 0]
+    let carry: u64 = 0
+    for i in 0..4 {
+        let (lo, hi) = mul64_wide(prod[i + 4], k)
+        let s1: u64 = t[i].wrapping_add(lo)
+        let c1: u64 = if s1 < t[i] { 1 } else { 0 }
+        let s2: u64 = s1.wrapping_add(carry)
+        let c2: u64 = if s2 < s1 { 1 } else { 0 }
+        t[i] = s2
+        carry = hi + c1 + c2
+    }
+    t[4] = carry
+
+    // Second fold of t[4] * k (at most ~97 bits).
+    let (f_lo, f_hi) = mul64_wide(t[4], k)
+    let r: [u64; 4] = [t[0], t[1], t[2], t[3]]
+    let s0: u64 = r[0].wrapping_add(f_lo)
+    let c0: u64 = if s0 < r[0] { 1 } else { 0 }
+    r[0] = s0
+
+    let s1a: u64 = r[1].wrapping_add(f_hi)
+    let c1a: u64 = if s1a < r[1] { 1 } else { 0 }
+    let s1b: u64 = s1a.wrapping_add(c0)
+    let c1b: u64 = if s1b < s1a { 1 } else { 0 }
+    r[1] = s1b
+
+    let c_prop: u64 = c1a + c1b
+    let s2: u64 = r[2].wrapping_add(c_prop)
+    let c2: u64 = if s2 < r[2] { 1 } else { 0 }
+    r[2] = s2
+
+    let s3: u64 = r[3].wrapping_add(c2)
+    let c3: u64 = if s3 < r[3] { 1 } else { 0 }
+    r[3] = s3
+
+    let res: U256 = U256 { d: r }
+    if c3 != 0 {
+        // Carry out of bit 256 -> add k once more (cannot overflow again since res is tiny).
+        let (res2, _) = add_raw(res, U256.from_u64(k))
+        res = res2
+    }
+    if U256.gte(res, SECP256K1_P) {
+        let (res3, _) = sub_raw(res, SECP256K1_P)
+        res3
+    } else {
+        res
+    }
+}
+
+pub fn fe_add(a: U256, b: U256) -> U256 {
+    mod_add(a, b, SECP256K1_P)
+}
+
+pub fn fe_sub(a: U256, b: U256) -> U256 {
+    mod_sub(a, b, SECP256K1_P)
+}
+
+pub fn fe_sqr(a: U256) -> U256 {
+    fe_mul(a, a)
+}
+
+pub fn fe_neg(a: U256) -> U256 {
+    if a.is_zero() { U256_ZERO } else { mod_sub(SECP256K1_P, a, SECP256K1_P) }
+}
+
+/// Field exponentiation `base^exp mod p`.
+priv fn fe_pow(base: U256, exp: U256) -> U256 {
+    let result: U256 = U256_ONE
+    let cur: U256 = base
+    for bit_idx in 0..256 {
+        if exp.bit(bit_idx) {
+            result = fe_mul(result, cur)
+        }
+        cur = fe_sqr(cur)
+    }
+    result
+}
+
+/// Field multiplicative inverse `a^(-1) mod p` (`a != 0`).
+pub fn fe_inv(a: U256) -> U256 {
+    fe_pow(a, SECP256K1_P_MINUS_2)
+}
+
+/// Field square root mod p (returns `.Some(y)` with `y^2 == a mod p`, or `.None` if non-residue).
+pub fn fe_sqrt(a: U256) -> Option<U256> {
+    let y: U256 = fe_pow(a, SECP256K1_P_PLUS_1_DIV_4)
+    if fe_sqr(y) == a {
+        .Some(y)
+    } else {
+        .None
+    }
+}
+
+/// Scalar arithmetic modulo curve order `n`.
+pub fn sc_reduce(a: U256) -> U256 {
+    if U256.gte(a, SECP256K1_N) {
+        let (r, _) = sub_raw(a, SECP256K1_N)
+        r
+    } else {
+        a
+    }
+}
+
+pub fn sc_add(a: U256, b: U256) -> U256 {
+    mod_add(sc_reduce(a), sc_reduce(b), SECP256K1_N)
+}
+
+pub fn sc_sub(a: U256, b: U256) -> U256 {
+    mod_sub(sc_reduce(a), sc_reduce(b), SECP256K1_N)
+}
+
+/// Exact scalar multiplication `(a * b) mod n` via double-and-add (simple & exact).
+pub fn sc_mul(a: U256, b: U256) -> U256 {
+    let acc: U256 = U256_ZERO
+    let addend: U256 = sc_reduce(a)
+    let rhs: U256 = sc_reduce(b)
+    for bit_idx in 0..256 {
+        if rhs.bit(bit_idx) {
+            acc = mod_add(acc, addend, SECP256K1_N)
+        }
+        addend = mod_add(addend, addend, SECP256K1_N)
+    }
+    acc
+}
+
+/// Scalar multiplicative inverse `a^(-1) mod n` (`1 <= a < n`).
+pub fn sc_inv(a: U256) -> U256 {
+    let result: U256 = U256_ONE
+    let cur: U256 = sc_reduce(a)
+    for bit_idx in 0..256 {
+        if SECP256K1_N_MINUS_2.bit(bit_idx) {
+            result = sc_mul(result, cur)
+        }
+        cur = sc_mul(cur, cur)
+    }
+    result
+}

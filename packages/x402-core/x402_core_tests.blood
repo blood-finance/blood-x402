@@ -1,0 +1,119 @@
+namespace x402_core
+
+priv fn hex32(h: str) -> [u8; 32] fails { Error } {
+    let v: Vec<u8> = std.enc.hex_decode_vec(h) catch { _ => fail Error.InvalidLength }
+    if v.len() != 32 {
+        fail Error.InvalidLength
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+test "byte-for-byte parity with independent Ethereum EIP-712 and EIP-3009 golden vectors" {
+    // Hardhat / Anvil test account #0 (publicly known dev-only key).
+    let priv_key: [u8; 32] = hex32("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
+    let addr: Address = address_from_private_key(priv_key)?
+    assert addr.to_hex() == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+
+    // Verify canonical EIP-712 and USDC EIP-3009 typehashes.
+    assert std.enc.hex_32(eip712_domain_typehash()) == "8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f"
+    assert std.enc.hex_32(eip3009_typehash()) == "7c7c6cdb67a18743f49ec6fa9b35f50d52ed05cbed4cc592e13b44501c1a2267"
+
+    // Verify Base Mainnet USDC EIP-712 domain separator.
+    let domain: Eip712Domain = Eip712Domain.usdc_base_mainnet()?
+    assert std.enc.hex_32(domain.separator()) == "02fa7265e7c5d81118673727957699e4d68f74cd74b7db77da710fe8a2c7834f"
+
+    // Verify TransferWithAuthorization structHash & EIP-712 digest.
+    let to_addr: Address = Address.from_hex("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")?
+    let nonce: [u8; 32] = hex32("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    let auth: TransferWithAuthorization = TransferWithAuthorization {
+        from: addr,
+        to: to_addr,
+        value: 10_000,
+        valid_after: 0,
+        valid_before: 1_799_999_999,
+        nonce,
+    }
+    assert std.enc.hex_32(auth.struct_hash()) == "c246b341220cd0cc97c49d18f2a6f75453da9d66390b4d2f564a5f01eef8dfc9"
+    let digest: [u8; 32] = eip3009_signing_digest(domain, auth)
+    assert std.enc.hex_32(digest) == "28c2ce9315967ba9ebe95c6f7605b552b039e44ad6c3a3aafcfced4e0459ca4c"
+
+    // Verify RFC 6979 deterministic signature (r, s, v) matches Python reference byte-for-byte!
+    let sig: Signature = sign_authorization(priv_key, domain, auth)?
+    assert std.enc.hex_32(sig.r) == "c4dcd2583c6899dfdce6eba0e930f1864d76a5a773b03b31596efba83a561c75"
+    assert std.enc.hex_32(sig.s) == "3ee8c1018a9a1980bba7ab6e989f7471ac73d42aa1208a3c12a58d68204bb387"
+    assert sig.v == 27u8
+
+    // Verify ecrecover recovers the exact signer address.
+    let recovered: Address = recover_address(digest, sig)?
+    assert recovered == addr
+
+    // Verify full offline verification check passes within validity window and rejects expired/early.
+    verify_authorization(domain, auth, sig, 1_700_000_000)?
+    assert (try verify_authorization(domain, auth, sig, 1_800_000_000)) == .Err(Error.AuthorizationExpired)
+    assert (try verify_authorization(domain, auth, sig, 0)) == .Err(Error.AuthorizationNotYetValid)
+}
+
+test "x402 spend cap blocks rogue 402 drain and header round-trips cleanly" {
+    let priv_key: [u8; 32] = hex32("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
+    let nonce: [u8; 32] = hex32("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?
+    let req: PaymentRequirements = PaymentRequirements {
+        scheme: "exact",
+        network: "base",
+        max_amount_required: "10000", // $0.01 USDC
+        resource: "https://api.example.com/v1/quote",
+        description: "Single quote request",
+        pay_to: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        max_timeout_seconds: 120,
+        asset_name: "USD Coin",
+        asset_version: "2",
+        chain_id: 8453,
+    }
+
+    // Rogue server asking for $10,000 USDC when agent cap is $0.05 (50,000 atomic) -> blocked!
+    let rogue: PaymentRequirements = PaymentRequirements {
+        max_amount_required: "10000000000",
+        ..req.clone()
+    }
+    let blocked: Result<PaymentPayload, Error> = try create_signed_payment(priv_key, rogue, 50_000, 1_750_000_000, nonce)
+    assert blocked == .Err(Error.SpendLimitExceeded)
+
+    // Legitimate $0.01 request signs cleanly, encodes to X-PAYMENT Base64, decodes, and verifies.
+    let payment: PaymentPayload = create_signed_payment(priv_key, req, 50_000, 1_750_000_000, nonce)?
+    let header_val: str = encode_payment_header(payment)
+    let decoded: PaymentPayload = decode_payment_header(header_val)?
+    assert decoded == payment
+
+    let payer: Address = verify_payment_payload(decoded, req, 1_750_000_010)?
+    assert payer.to_hex() == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+
+    // Tampered recipient fails verification.
+    let tampered_req: PaymentRequirements = PaymentRequirements {
+        pay_to: "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        ..req.clone()
+    }
+    assert (try verify_payment_payload(decoded, tampered_req, 1_750_000_010)) == .Err(Error.RecipientMismatch)
+}
+
+test "std.crypto.Secret signs offline and wipes cleanly" {
+    let raw: [u8; 32] = hex32("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
+    let secret: std.crypto.Secret<[u8; 32]> = std.crypto.Secret.new(move raw)
+    defer std.crypto.Secret.wipe(move secret)
+    let addr: Address = address_from_secret(secret)?
+    assert addr.to_hex() == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+    let domain: Eip712Domain = Eip712Domain.usdc_base_mainnet()?
+    let auth: TransferWithAuthorization = TransferWithAuthorization {
+        from: addr,
+        to: Address.from_hex("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")?,
+        value: 10_000,
+        valid_after: 0,
+        valid_before: 1_799_999_999,
+        nonce: hex32("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?,
+    }
+    let sig: Signature = sign_authorization_secret(secret, domain, auth)?
+    verify_authorization(domain, auth, sig, 1_700_000_000)?
+}

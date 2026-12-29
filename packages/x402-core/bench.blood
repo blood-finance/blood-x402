@@ -1,0 +1,60 @@
+namespace x402_core
+
+/// Benchmarks full offline EIP-3009 digest + RFC 6979 secp256k1 signing (`caps: []`).
+pub fn bench_sign_eip3009(mut b: std.perf.Bencher) -> u64 {
+    let key_res: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")
+    let priv_key: [u8; 32] = [0u8; 32]
+    if key_res is .Ok(kv) {
+        for i in 0..32 { priv_key[i] = kv[i] }
+    }
+    let domain_res: Result<Eip712Domain, Error> = try Eip712Domain.usdc_base_mainnet()
+    let from_res: Result<Address, Error> = try Address.from_hex("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
+    let to_res: Result<Address, Error> = try Address.from_hex("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+    let acc: u64 = 0
+    if domain_res is .Ok(domain) && from_res is .Ok(from_addr) && to_res is .Ok(to_addr) {
+        let auth: TransferWithAuthorization = TransferWithAuthorization {
+            from: from_addr,
+            to: to_addr,
+            value: 10_000,
+            valid_after: 0,
+            valid_before: 1_799_999_999,
+            nonce: [0x11u8; 32],
+        }
+        while b.step() {
+            let sig_res: Result<Signature, Error> = try sign_authorization(priv_key, domain, auth)
+            if sig_res is .Ok(sig) {
+                acc += sig.v.to_u64()
+            }
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks Base64 + JSON encode/decode round-trip of an x402 `X-PAYMENT` header.
+pub fn bench_header_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let payload: PaymentPayload = PaymentPayload {
+        x402_version: 1,
+        scheme: "exact",
+        network: "base",
+        payload: ExactEvmPayload {
+            signature: "0xc4dcd2583c6899dfdce6eba0e930f1864d76a5a773b03b31596efba83a561c753ee8c1018a9a1980bba7ab6e989f7471ac73d42aa1208a3c12a58d68204bb3871b",
+            authorization: ExactEvmAuthorization {
+                from: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+                to: "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+                value: "10000",
+                valid_after: "0",
+                valid_before: "1799999999",
+                nonce: "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            },
+        },
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let hdr: str = encode_payment_header(payload)
+        let dec: Result<PaymentPayload, Error> = try decode_payment_header(hdr)
+        if dec is .Ok(p) {
+            acc += p.x402_version
+        }
+    }
+    acc.black_box()
+}

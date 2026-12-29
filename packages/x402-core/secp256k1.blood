@@ -1,0 +1,377 @@
+namespace x402_core
+
+/// secp256k1 generator point G = (Gx, Gy).
+pub const SECP256K1_GX: U256 = U256 {
+    d: [
+        0x59F2_815B_16F8_1798u64,
+        0x029B_FCDB_2DCE_28D9u64,
+        0x55A0_6295_CE87_0B07u64,
+        0x79BE_667E_F9DC_BBACu64,
+    ]
+}
+
+pub const SECP256K1_GY: U256 = U256 {
+    d: [
+        0x9C47_D08F_FB10_D4B8u64,
+        0xFD17_B448_A685_5419u64,
+        0x5DA4_FBFC_0E11_08A8u64,
+        0x483A_DA77_26A3_C465u64,
+    ]
+}
+
+/// Affine point on secp256k1 (`y^2 = x^3 + 7 mod p`).
+@derive(Copy, Eq)
+pub struct AffinePoint {
+    pub x: U256
+    pub y: U256
+    pub infinity: bool
+}
+
+/// Jacobian projective point `(X, Y, Z)` representing `(X/Z^2, Y/Z^3)`.
+@derive(Copy, Eq)
+priv struct JacPoint {
+    x: U256
+    y: U256
+    z: U256
+    infinity: bool
+}
+
+priv fn jac_infinity() -> JacPoint {
+    JacPoint { x: U256_ONE, y: U256_ONE, z: U256_ZERO, infinity: true }
+}
+
+priv fn jac_from_affine(p: AffinePoint) -> JacPoint {
+    if p.infinity {
+        jac_infinity()
+    } else {
+        JacPoint { x: p.x, y: p.y, z: U256_ONE, infinity: false }
+    }
+}
+
+priv fn jac_to_affine(p: JacPoint) -> AffinePoint {
+    if p.infinity || p.z.is_zero() {
+        return AffinePoint { x: U256_ZERO, y: U256_ZERO, infinity: true }
+    }
+    let z_inv: U256 = fe_inv(p.z)
+    let z_inv2: U256 = fe_sqr(z_inv)
+    let z_inv3: U256 = fe_mul(z_inv2, z_inv)
+    AffinePoint {
+        x: fe_mul(p.x, z_inv2),
+        y: fe_mul(p.y, z_inv3),
+        infinity: false,
+    }
+}
+
+/// Jacobian point doubling for a = 0 (`y^2 = x^3 + 7`).
+priv fn jac_double(p: JacPoint) -> JacPoint {
+    if p.infinity || p.y.is_zero() {
+        return jac_infinity()
+    }
+    // Standard dbl-2009-l formulas for a = 0:
+    // A = X1^2, B = Y1^2, C = B^2
+    // D = 2 * ((X1 + B)^2 - A - C)
+    // E = 3 * A
+    // F = E^2
+    // X3 = F - 2*D
+    // Y3 = E * (D - X3) - 8 * C
+    // Z3 = 2 * Y1 * Z1
+    let a: U256 = fe_sqr(p.x)
+    let b: U256 = fe_sqr(p.y)
+    let c: U256 = fe_sqr(b)
+    let x_plus_b: U256 = fe_add(p.x, b)
+    let d_half: U256 = fe_sub(fe_sub(fe_sqr(x_plus_b), a), c)
+    let d: U256 = fe_add(d_half, d_half)
+    let e: U256 = fe_add(fe_add(a, a), a)
+    let f: U256 = fe_sqr(e)
+    let x3: U256 = fe_sub(f, fe_add(d, d))
+    let c2: U256 = fe_add(c, c)
+    let c4: U256 = fe_add(c2, c2)
+    let c8: U256 = fe_add(c4, c4)
+    let y3: U256 = fe_sub(fe_mul(e, fe_sub(d, x3)), c8)
+    let yz: U256 = fe_mul(p.y, p.z)
+    let z3: U256 = fe_add(yz, yz)
+    JacPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+/// Jacobian point addition `P + Q`.
+priv fn jac_add(p: JacPoint, q: JacPoint) -> JacPoint {
+    if p.infinity { return q }
+    if q.infinity { return p }
+    let z1z1: U256 = fe_sqr(p.z)
+    let z2z2: U256 = fe_sqr(q.z)
+    let u1: U256 = fe_mul(p.x, z2z2)
+    let u2: U256 = fe_mul(q.x, z1z1)
+    let s1: U256 = fe_mul(p.y, fe_mul(q.z, z2z2))
+    let s2: U256 = fe_mul(q.y, fe_mul(p.z, z1z1))
+    if u1 == u2 {
+        if s1 == s2 {
+            return jac_double(p)
+        } else {
+            return jac_infinity()
+        }
+    }
+    let h: U256 = fe_sub(u2, u1)
+    let i_val: U256 = fe_sqr(fe_add(h, h))
+    let j: U256 = fe_mul(h, i_val)
+    let r: U256 = fe_add(fe_sub(s2, s1), fe_sub(s2, s1))
+    let v: U256 = fe_mul(u1, i_val)
+    let x3: U256 = fe_sub(fe_sub(fe_sqr(r), j), fe_add(v, v))
+    let s1j: U256 = fe_mul(s1, j)
+    let y3: U256 = fe_sub(fe_mul(r, fe_sub(v, x3)), fe_add(s1j, s1j))
+    let z1_plus_z2: U256 = fe_add(p.z, q.z)
+    let z3: U256 = fe_mul(fe_sub(fe_sub(fe_sqr(z1_plus_z2), z1z1), z2z2), h)
+    JacPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+/// Scalar multiplication `k * base` on secp256k1.
+pub fn scalar_mul(k: U256, base: AffinePoint) -> AffinePoint {
+    let acc: JacPoint = jac_infinity()
+    let addend: JacPoint = jac_from_affine(base)
+    for bit_idx in 0..256 {
+        if k.bit(bit_idx) {
+            acc = jac_add(acc, addend)
+        }
+        addend = jac_double(addend)
+    }
+    jac_to_affine(acc)
+}
+
+pub fn generator_mul(k: U256) -> AffinePoint {
+    scalar_mul(k, AffinePoint { x: SECP256K1_GX, y: SECP256K1_GY, infinity: false })
+}
+
+/// Recoverable 65-byte Ethereum ECDSA signature `(r, s, v)` where `v` is 27 or 28 (low-S canonical).
+@derive(Copy, Eq, Show)
+pub struct Signature {
+    pub r: [u8; 32]
+    pub s: [u8; 32]
+    pub v: u8
+}
+
+/// Encodes signature as 65 bytes (`r || s || v`).
+pub fn Signature.to_bytes(sig: Signature) -> [u8; 65] {
+    let out: [u8; 65] = [0u8; 65]
+    for i in 0..32 {
+        out[i] = sig.r[i]
+        out[32 + i] = sig.s[i]
+    }
+    out[64] = sig.v
+    out
+}
+
+/// Encodes signature as `0x`-prefixed lowercase 130-char hex string.
+pub fn Signature.to_hex(sig: Signature) -> str {
+    let b: [u8; 65] = sig.to_bytes()
+    let s: str = "0x"
+    s.push(std.enc.hex_str(b))
+    s
+}
+
+/// Parses a `0x`-prefixed or bare 65-byte hex signature.
+pub fn Signature.from_hex(hex_str: str) -> Signature fails { Error } {
+    let body: view str = if hex_str.starts_with("0x") || hex_str.starts_with("0X") {
+        hex_str[2..]
+    } else {
+        hex_str
+    }
+    if body.len() != 130 {
+        fail Error.InvalidSignature
+    }
+    let raw: Vec<u8> = std.enc.hex_decode_vec(body) catch { _ => fail Error.InvalidSignature }
+    if raw.len() != 65 {
+        fail Error.InvalidSignature
+    }
+    let r: [u8; 32] = [0u8; 32]
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        r[i] = raw[i]
+        s[i] = raw[32 + i]
+    }
+    let v: u8 = raw[64]
+    if v != 27u8 && v != 28u8 {
+        fail Error.InvalidSignature
+    }
+    Signature { r, s, v }
+}
+
+/// Derives the 20-byte Ethereum address from a 32-byte private key (`caps: []`).
+pub fn address_from_private_key(priv_key: [u8; 32]) -> Address fails { Error } {
+    let d: U256 = U256.from_be_bytes(priv_key)?
+    if d.is_zero() || U256.gte(d, SECP256K1_N) {
+        fail Error.InvalidPrivateKey
+    }
+    let pub_pt: AffinePoint = generator_mul(d)
+    address_from_pubkey(pub_pt)?
+}
+
+/// Derives the 20-byte Ethereum address from a `std.crypto.Secret<[u8; 32]>` without exposing it in logs.
+pub fn address_from_secret(secret: std.crypto.Secret<[u8; 32]>) -> Address fails { Error } {
+    let raw: [u8] = secret.expose_bytes()
+    if raw.len() != 32 {
+        fail Error.InvalidPrivateKey
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        key[i] = raw[i]
+    }
+    address_from_private_key(key)?
+}
+
+pub fn address_from_pubkey(pt: AffinePoint) -> Address fails { Error } {
+    if pt.infinity {
+        fail Error.InvalidSignature
+    }
+    let uncompressed: [u8; 64] = [0u8; 64]
+    let xb: [u8; 32] = pt.x.to_be_bytes()
+    let yb: [u8; 32] = pt.y.to_be_bytes()
+    for i in 0..32 {
+        uncompressed[i] = xb[i]
+        uncompressed[32 + i] = yb[i]
+    }
+    let hash: [u8; 32] = std.crypto.keccak256(uncompressed)
+    let addr: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        addr[i] = hash[12 + i]
+    }
+    Address { bytes: addr }
+}
+
+/// RFC 6979 deterministic nonce generation (HMAC-SHA256) for secp256k1.
+priv fn rfc6979_nonce(priv_key: [u8; 32], digest: [u8; 32]) -> U256 fails { Error } {
+    let v: [u8; 32] = [0x01u8; 32]
+    let k: [u8; 32] = [0x00u8; 32]
+    let h1_int: U256 = sc_reduce(U256.from_be_bytes(digest)?)
+    let h1: [u8; 32] = h1_int.to_be_bytes()
+
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(97)
+    // Step d: K = HMAC_K(V || 0x00 || int2octets(x) || bits2octets(h1))
+    msg.push_bytes(v)
+    msg.push_byte(0x00u8)
+    msg.push_bytes(priv_key)
+    msg.push_bytes(h1)
+    k = std.crypto.hmac_sha256(k, msg)
+    // Step e: V = HMAC_K(V)
+    v = std.crypto.hmac_sha256(k, v)
+    // Step f: K = HMAC_K(V || 0x01 || int2octets(x) || bits2octets(h1))
+    msg.clear()
+    msg.push_bytes(v)
+    msg.push_byte(0x01u8)
+    msg.push_bytes(priv_key)
+    msg.push_bytes(h1)
+    k = std.crypto.hmac_sha256(k, msg)
+    // Step g: V = HMAC_K(V)
+    v = std.crypto.hmac_sha256(k, v)
+
+    // Step h: iterate until 1 <= cand < n.
+    for _ in 0..1024 {
+        v = std.crypto.hmac_sha256(k, v)
+        let cand: U256 = U256.from_be_bytes(v)?
+        if !cand.is_zero() && U256.lt(cand, SECP256K1_N) {
+            return cand
+        }
+        msg.clear()
+        msg.push_bytes(v)
+        msg.push_byte(0x00u8)
+        k = std.crypto.hmac_sha256(k, msg)
+        v = std.crypto.hmac_sha256(k, v)
+    }
+    fail Error.SigningFailed
+}
+
+/// Signs a 32-byte digest deterministically (RFC 6979 + EIP-2 canonical low-S).
+/// Compiles strictly with `caps: []` — zero network, disk, clock, or OS RNG access.
+pub fn sign_digest(priv_key: [u8; 32], digest: [u8; 32]) -> Signature fails { Error } {
+    let d: U256 = U256.from_be_bytes(priv_key)?
+    if d.is_zero() || U256.gte(d, SECP256K1_N) {
+        fail Error.InvalidPrivateKey
+    }
+    let z: U256 = U256.from_be_bytes(digest)?
+    let k: U256 = rfc6979_nonce(priv_key, digest)?
+    let pt: AffinePoint = generator_mul(k)
+    if pt.infinity {
+        fail Error.SigningFailed
+    }
+    let r: U256 = sc_reduce(pt.x)
+    if r.is_zero() {
+        fail Error.SigningFailed
+    }
+    let recid: u8 = (if pt.y.is_odd() { 1u8 } else { 0u8 })
+        | (if U256.gte(pt.x, SECP256K1_N) { 2u8 } else { 0u8 })
+    let k_inv: U256 = sc_inv(k)
+    let rd: U256 = sc_mul(r, d)
+    let s: U256 = sc_mul(k_inv, sc_add(z, rd))
+    if s.is_zero() {
+        fail Error.SigningFailed
+    }
+    // Enforce EIP-2 low-S canonical form.
+    if U256.gt(s, SECP256K1_HALF_N) {
+        s = sc_sub(SECP256K1_N, s)
+        recid = recid ^ 1u8
+    }
+    Signature {
+        r: r.to_be_bytes(),
+        s: s.to_be_bytes(),
+        v: 27u8 + recid,
+    }
+}
+
+/// Signs a 32-byte digest using a volatile-zeroed `std.crypto.Secret<[u8; 32]>`.
+pub fn sign_digest_secret(secret: std.crypto.Secret<[u8; 32]>, digest: [u8; 32]) -> Signature fails { Error } {
+    let raw: [u8] = secret.expose_bytes()
+    if raw.len() != 32 {
+        fail Error.InvalidPrivateKey
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        key[i] = raw[i]
+    }
+    sign_digest(key, digest)?
+}
+
+/// Ethereum `ecrecover`: recovers the signer's 20-byte address from `(digest, signature)`.
+/// Rejects non-canonical high-S signatures (EIP-2) and invalid recovery IDs.
+pub fn recover_address(digest: [u8; 32], sig: Signature) -> Address fails { Error } {
+    if sig.v < 27u8 || sig.v > 30u8 {
+        fail Error.InvalidSignature
+    }
+    let recid: u8 = sig.v - 27u8
+    let r: U256 = U256.from_be_bytes(sig.r)?
+    let s: U256 = U256.from_be_bytes(sig.s)?
+    if r.is_zero() || U256.gte(r, SECP256K1_N) {
+        fail Error.InvalidSignature
+    }
+    if s.is_zero() || U256.gt(s, SECP256K1_HALF_N) {
+        fail Error.InvalidSignature
+    }
+
+    // Reconstruct curve point R from x = r (+ n if recid >= 2) and y parity.
+    let rx: U256 = if (recid & 2u8) != 0u8 {
+        let (x2, carry) = (mod_add(r, SECP256K1_N, SECP256K1_P), 0u64)
+        let _ = carry
+        x2
+    } else {
+        r
+    }
+    if U256.gte(rx, SECP256K1_P) {
+        fail Error.InvalidSignature
+    }
+    // y^2 = x^3 + 7 mod p
+    let rhs: U256 = fe_add(fe_mul(fe_sqr(rx), rx), U256.from_u64(7))
+    let y_cand: U256 = match fe_sqrt(rhs) {
+        .Some(y) => y
+        .None => fail Error.InvalidSignature
+    }
+    let want_odd: bool = (recid & 1u8) == 1u8
+    let ry: U256 = if y_cand.is_odd() == want_odd { y_cand } else { fe_neg(y_cand) }
+    let r_pt: AffinePoint = AffinePoint { x: rx, y: ry, infinity: false }
+
+    // Q = r^-1 * (s * R - z * G)
+    let z: U256 = sc_reduce(U256.from_be_bytes(digest)?)
+    let r_inv: U256 = sc_inv(r)
+    let u1: U256 = sc_mul(r_inv, sc_sub(SECP256K1_N, z))
+    let u2: U256 = sc_mul(r_inv, s)
+    let p1: JacPoint = jac_from_affine(generator_mul(u1))
+    let p2: JacPoint = jac_from_affine(scalar_mul(u2, r_pt))
+    let q: AffinePoint = jac_to_affine(jac_add(p1, p2))
+    address_from_pubkey(q)?
+}

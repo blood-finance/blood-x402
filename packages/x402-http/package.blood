@@ -1,0 +1,8 @@
+Package {
+    name: "x402_http"
+    version: "0.1.0"
+    caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "x402_core", source: .Path { path: "../x402-core" }, caps: [] }
+    ]
+}

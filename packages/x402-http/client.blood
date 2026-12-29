@@ -1,0 +1,69 @@
+namespace x402_http
+
+/// Configuration for a spend-capped autonomous x402 HTTP client.
+@derive(Eq, Show)
+pub struct AgentClientConfig {
+    /// Hard ceiling (atomic token units, e.g., 50_000 = $0.05 USDC) the agent may sign per request.
+    pub max_amount_atomic: u64
+    /// Allowed network identifier (e.g., `"base"` or `"base-sepolia"`).
+    pub allowed_network: str
+}
+
+/// Sends an HTTP request through `HttpTransport`; if the server responds `402 Payment Required`:
+/// 1. Parses the `PAYMENT-REQUIRED` challenge.
+/// 2. Selects a matching requirement on `cfg.allowed_network`.
+/// 3. Enforces `cfg.max_amount_atomic` spend cap and signs offline in `x402_core` (`caps: []`).
+/// 4. Retries the original request with the signed `X-PAYMENT` header attached.
+pub fn fetch_with_x402(
+    req: HttpRequest,
+    config: AgentClientConfig,
+    priv_key: [u8; 32],
+    now_unix: u64,
+    nonce: [u8; 32],
+) -> HttpResponse needs { HttpTransport } fails { HttpError } {
+    let first: HttpResponse = HttpTransport.send(req)?
+    if first.status != 402u16 {
+        return first
+    }
+    let required: x402_core.PaymentRequiredResponse = match first.header_value(x402_core.HEADER_PAYMENT_REQUIRED) {
+        .Some(hdr_val) => x402_core.decode_required_header(hdr_val) catch { e => fail HttpError.Core(e) }
+        .None => std.json.decode<x402_core.PaymentRequiredResponse>(first.body) catch {
+            _ => fail HttpError.Core(x402_core.Error.InvalidJson)
+        }
+    }
+    let chosen: Option<x402_core.PaymentRequirements> = .None
+    for item in required.accepts {
+        if item.scheme == x402_core.SCHEME_EXACT && item.network == config.allowed_network {
+            chosen = .Some(item.clone())
+            break
+        }
+    }
+    let accept: x402_core.PaymentRequirements = match chosen {
+        .Some(r) => r
+        .None => fail HttpError.NoAcceptableRequirement
+    }
+    // Sign strictly offline inside zero-capability `x402_core` with hard spend-cap enforcement.
+    let payment: x402_core.PaymentPayload = x402_core.create_signed_payment(
+        priv_key,
+        accept,
+        config.max_amount_atomic,
+        now_unix,
+        nonce,
+    ) catch {
+        e => fail HttpError.Core(e)
+    }
+    let x_payment_val: str = x402_core.encode_payment_header(payment)
+    let retry_headers: Vec<HttpHeader> = req.headers.clone()
+    retry_headers.push(HttpHeader { name: x402_core.HEADER_X_PAYMENT, value: x_payment_val })
+    let paid_req: HttpRequest = HttpRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: retry_headers,
+        body: req.body.clone(),
+    }
+    let second: HttpResponse = HttpTransport.send(paid_req)?
+    if second.status == 402u16 {
+        fail HttpError.PaymentNotAccepted(second.status)
+    }
+    second
+}

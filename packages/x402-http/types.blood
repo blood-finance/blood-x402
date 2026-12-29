@@ -1,0 +1,127 @@
+namespace x402_http
+
+/// Single HTTP header key-value pair.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Minimal transport-agnostic HTTP request used by x402 paywall middleware and agent clients.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: str = ""
+}
+
+/// Minimal transport-agnostic HTTP response.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: str = ""
+}
+
+pub fn HttpRequest.header_value(req: HttpRequest, target: str) -> Option<str> {
+    for h in req.headers {
+        if eq_ascii_ci(h.name, target) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn HttpResponse.header_value(resp: HttpResponse, target: str) -> Option<str> {
+    for h in resp.headers {
+        if eq_ascii_ci(h.name, target) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if ascii_lower(ab[i]) != ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Errors raised by x402 HTTP middleware, client, or facilitator interactions.
+@derive(Eq, Show)
+pub enum HttpError {
+    Core(x402_core.Error)
+    TransportFailed(str)
+    FacilitatorRejected(str)
+    NoAcceptableRequirement
+    PaymentNotAccepted(u16)
+}
+
+/// Swappable x402 facilitator service (`/verify` and `/settle`).
+/// Production layers talk to a remote facilitator over `std.sys.Net`;
+/// `Facilitator.OfflineVerifier` performs full local EIP-3009 cryptographic verification for tests.
+pub service Facilitator {
+    fn verify(
+        payment: x402_core.PaymentPayload,
+        req: x402_core.PaymentRequirements,
+        now_unix: u64,
+    ) -> x402_core.Address fails { HttpError }
+
+    fn settle(
+        payment: x402_core.PaymentPayload,
+        req: x402_core.PaymentRequirements,
+        now_unix: u64,
+    ) -> x402_core.SettlementResponse fails { HttpError }
+}
+
+/// Local cryptographic facilitator layer: verifies EIP-712/EIP-3009 signatures using `x402_core`
+/// and produces deterministic synthetic settlement receipts for offline testing.
+pub layer Facilitator.LocalVerifier: Facilitator {
+    fn verify(
+        payment: x402_core.PaymentPayload,
+        req: x402_core.PaymentRequirements,
+        now_unix: u64,
+    ) -> x402_core.Address fails { HttpError } {
+        x402_core.verify_payment_payload(payment, req, now_unix) catch {
+            e => fail HttpError.Core(e)
+        }
+    }
+
+    fn settle(
+        payment: x402_core.PaymentPayload,
+        req: x402_core.PaymentRequirements,
+        now_unix: u64,
+    ) -> x402_core.SettlementResponse fails { HttpError } {
+        let payer: x402_core.Address = x402_core.verify_payment_payload(payment, req, now_unix) catch {
+            e => fail HttpError.Core(e)
+        }
+        let tx_digest: [u8; 32] = std.crypto.keccak256(payment.payload.signature)
+        let tx_hash: str = "0x"
+        tx_hash.push(std.enc.hex_32(tx_digest))
+        x402_core.SettlementResponse {
+            success: true,
+            tx_hash,
+            network: req.network.clone(),
+            payer: payer.to_hex(),
+            error_reason: "",
+        }
+    }
+}
+
+/// Swappable HTTP transport service for agentic x402 clients.
+pub service HttpTransport {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError }
+}

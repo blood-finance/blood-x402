@@ -1,0 +1,265 @@
+namespace x402_core
+
+/// Standard HTTP headers defined by the x402 payment protocol.
+pub const HEADER_PAYMENT_REQUIRED: str = "PAYMENT-REQUIRED"
+pub const HEADER_X_PAYMENT: str = "X-PAYMENT"
+pub const HEADER_X_PAYMENT_RESPONSE: str = "X-PAYMENT-RESPONSE"
+pub const X402_VERSION: u64 = 1
+pub const SCHEME_EXACT: str = "exact"
+
+/// Recoverable domain, cryptographic, and wire-format errors for `x402_core`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidLength
+    InvalidAddress
+    InvalidPrivateKey
+    InvalidSignature
+    InvalidNonce
+    InvalidAmount
+    InvalidHeader
+    InvalidJson
+    UnsupportedScheme
+    UnsupportedVersion
+    SigningFailed
+    SignerMismatch
+    AuthorizationExpired
+    AuthorizationNotYetValid
+    SpendLimitExceeded
+    RecipientMismatch
+    NetworkMismatch
+    AssetMismatch
+    InsufficientAmount
+}
+
+/// Payment requirements advertised by a `402 Payment Required` server.
+@derive(Eq, Show, std.Json)
+pub struct PaymentRequirements {
+    pub scheme: str
+    pub network: str
+    pub max_amount_required: str
+    pub resource: str
+    pub description: str = ""
+    pub pay_to: str
+    pub asset: str
+    pub max_timeout_seconds: u64 = 60
+    pub asset_name: str = "USD Coin"
+    pub asset_version: str = "2"
+    pub chain_id: u64 = 8453
+}
+
+/// Top-level `402 Payment Required` JSON body / `PAYMENT-REQUIRED` header payload.
+@derive(Eq, Show, std.Json)
+pub struct PaymentRequiredResponse {
+    pub x402_version: u64
+    pub error: str = "Payment required"
+    pub accepts: Vec<PaymentRequirements>
+}
+
+/// EIP-3009 authorization fields serialized inside the x402 exact-scheme payment payload.
+@derive(Eq, Show, std.Json)
+pub struct ExactEvmAuthorization {
+    pub from: str
+    pub to: str
+    pub value: str
+    pub valid_after: str
+    pub valid_before: str
+    pub nonce: str
+}
+
+/// Exact-scheme EVM payload (`signature` + `authorization`).
+@derive(Eq, Show, std.Json)
+pub struct ExactEvmPayload {
+    pub signature: str
+    pub authorization: ExactEvmAuthorization
+}
+
+/// Signed client payment payload encoded as Base64 in the `X-PAYMENT` HTTP header.
+@derive(Eq, Show, std.Json)
+pub struct PaymentPayload {
+    pub x402_version: u64
+    pub scheme: str
+    pub network: str
+    pub payload: ExactEvmPayload
+}
+
+/// Settlement receipt returned by the server in `X-PAYMENT-RESPONSE`.
+@derive(Eq, Show, std.Json)
+pub struct SettlementResponse {
+    pub success: bool
+    pub tx_hash: str = ""
+    pub network: str
+    pub payer: str = ""
+    pub error_reason: str = ""
+}
+
+/// Encodes a `PaymentPayload` as Base64 JSON for the `X-PAYMENT` header.
+pub fn encode_payment_header(p: PaymentPayload) -> str {
+    let json: str = std.json.encode(p)
+    std.enc.base64_str(json, std.enc.Base64.Standard)
+}
+
+/// Decodes a Base64-encoded `X-PAYMENT` header into a typed `PaymentPayload`.
+pub fn decode_payment_header(header_val: str) -> PaymentPayload fails { Error } {
+    let raw: Vec<u8> = std.enc.base64_decode_vec(header_val, std.enc.Base64.Standard) catch {
+        _ => fail Error.InvalidHeader
+    }
+    let json_str: str = std.text.from_utf8(raw) catch { _ => fail Error.InvalidHeader }
+    let payload: PaymentPayload = std.json.decode<PaymentPayload>(json_str) catch {
+        _ => fail Error.InvalidJson
+    }
+    if payload.x402_version != X402_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    if payload.scheme != SCHEME_EXACT {
+        fail Error.UnsupportedScheme
+    }
+    payload
+}
+
+/// Encodes a `PaymentRequiredResponse` as Base64 JSON for the `PAYMENT-REQUIRED` header.
+pub fn encode_required_header(req: PaymentRequiredResponse) -> str {
+    let json: str = std.json.encode(req)
+    std.enc.base64_str(json, std.enc.Base64.Standard)
+}
+
+/// Decodes a Base64 `PAYMENT-REQUIRED` header.
+pub fn decode_required_header(header_val: str) -> PaymentRequiredResponse fails { Error } {
+    let raw: Vec<u8> = std.enc.base64_decode_vec(header_val, std.enc.Base64.Standard) catch {
+        _ => fail Error.InvalidHeader
+    }
+    let json_str: str = std.text.from_utf8(raw) catch { _ => fail Error.InvalidHeader }
+    std.json.decode<PaymentRequiredResponse>(json_str) catch { _ => fail Error.InvalidJson }
+}
+
+/// Parses a `0x`-prefixed or bare 32-byte hex nonce.
+pub fn parse_nonce_hex(hex_str: str) -> [u8; 32] fails { Error } {
+    let body: view str = if hex_str.starts_with("0x") || hex_str.starts_with("0X") {
+        hex_str[2..]
+    } else {
+        hex_str
+    }
+    if body.len() != 64 {
+        fail Error.InvalidNonce
+    }
+    let raw: Vec<u8> = std.enc.hex_decode_vec(body) catch { _ => fail Error.InvalidNonce }
+    if raw.len() != 32 {
+        fail Error.InvalidNonce
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+pub fn format_u64(v: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+/// Builds and signs a complete x402 `PaymentPayload` offline (`caps: []`), enforcing a hard
+/// `max_amount_atomic` spend cap so autonomous agents cannot be drained by malicious 402 servers.
+pub fn create_signed_payment(
+    priv_key: [u8; 32],
+    req: PaymentRequirements,
+    max_amount_atomic: u64,
+    now_unix: u64,
+    nonce: [u8; 32],
+) -> PaymentPayload fails { Error } {
+    if req.scheme != SCHEME_EXACT {
+        fail Error.UnsupportedScheme
+    }
+    let amount: u64 = std.num.parse_u64(req.max_amount_required) catch { _ => fail Error.InvalidAmount }
+    if amount > max_amount_atomic {
+        fail Error.SpendLimitExceeded
+    }
+    let from_addr: Address = address_from_private_key(priv_key)?
+    let to_addr: Address = Address.from_hex(req.pay_to)?
+    let asset_addr: Address = Address.from_hex(req.asset)?
+    let domain: Eip712Domain = Eip712Domain {
+        name: req.asset_name.clone(),
+        version: req.asset_version.clone(),
+        chain_id: req.chain_id,
+        verifying_contract: asset_addr,
+    }
+    let valid_after: u64 = if now_unix > 60 { now_unix - 60 } else { 0 }
+    let valid_before: u64 = now_unix.checked_add(req.max_timeout_seconds) ?? std.u64.MAX
+    let auth: TransferWithAuthorization = TransferWithAuthorization {
+        from: from_addr,
+        to: to_addr,
+        value: amount,
+        valid_after,
+        valid_before,
+        nonce,
+    }
+    let sig: Signature = sign_authorization(priv_key, domain, auth)?
+    let nonce_hex: str = "0x"
+    nonce_hex.push(std.enc.hex_32(nonce))
+    PaymentPayload {
+        x402_version: X402_VERSION,
+        scheme: SCHEME_EXACT,
+        network: req.network.clone(),
+        payload: ExactEvmPayload {
+            signature: sig.to_hex(),
+            authorization: ExactEvmAuthorization {
+                from: from_addr.to_hex(),
+                to: to_addr.to_hex(),
+                value: format_u64(amount),
+                valid_after: format_u64(valid_after),
+                valid_before: format_u64(valid_before),
+                nonce: nonce_hex,
+            },
+        },
+    }
+}
+
+/// Cryptographically and semantically validates a `PaymentPayload` against `PaymentRequirements`
+/// completely offline (`caps: []`), returning the verified payer `Address`.
+pub fn verify_payment_payload(
+    payment: PaymentPayload,
+    req: PaymentRequirements,
+    now_unix: u64,
+) -> Address fails { Error } {
+    if payment.x402_version != X402_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    if payment.scheme != SCHEME_EXACT || req.scheme != SCHEME_EXACT {
+        fail Error.UnsupportedScheme
+    }
+    if payment.network != req.network {
+        fail Error.NetworkMismatch
+    }
+    let req_amount: u64 = std.num.parse_u64(req.max_amount_required) catch { _ => fail Error.InvalidAmount }
+    let pay_amount: u64 = std.num.parse_u64(payment.payload.authorization.value) catch { _ => fail Error.InvalidAmount }
+    if pay_amount < req_amount {
+        fail Error.InsufficientAmount
+    }
+    let valid_after: u64 = std.num.parse_u64(payment.payload.authorization.valid_after) catch { _ => fail Error.InvalidAmount }
+    let valid_before: u64 = std.num.parse_u64(payment.payload.authorization.valid_before) catch { _ => fail Error.InvalidAmount }
+    let from_addr: Address = Address.from_hex(payment.payload.authorization.from)?
+    let to_addr: Address = Address.from_hex(payment.payload.authorization.to)?
+    let want_to: Address = Address.from_hex(req.pay_to)?
+    if to_addr != want_to {
+        fail Error.RecipientMismatch
+    }
+    let asset_addr: Address = Address.from_hex(req.asset)?
+    let nonce: [u8; 32] = parse_nonce_hex(payment.payload.authorization.nonce)?
+    let sig: Signature = Signature.from_hex(payment.payload.signature)?
+    let domain: Eip712Domain = Eip712Domain {
+        name: req.asset_name.clone(),
+        version: req.asset_version.clone(),
+        chain_id: req.chain_id,
+        verifying_contract: asset_addr,
+    }
+    let auth: TransferWithAuthorization = TransferWithAuthorization {
+        from: from_addr,
+        to: to_addr,
+        value: pay_amount,
+        valid_after,
+        valid_before,
+        nonce,
+    }
+    verify_authorization(domain, auth, sig, now_unix)?
+    from_addr
+}

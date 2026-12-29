@@ -1,0 +1,3 @@
+Workspace {
+    members: ["packages/x402-core", "packages/x402-http"]
+}

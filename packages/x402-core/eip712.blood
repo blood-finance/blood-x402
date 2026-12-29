@@ -1,0 +1,188 @@
+namespace x402_core
+
+/// 20-byte Ethereum / EVM address.
+@derive(Copy, Eq, Hash)
+pub struct Address {
+    pub bytes: [u8; 20]
+}
+
+pub fn Address.from_hex(hex_str: str) -> Address fails { Error } {
+    let body: view str = if hex_str.starts_with("0x") || hex_str.starts_with("0X") {
+        hex_str[2..]
+    } else {
+        hex_str
+    }
+    if body.len() != 40 {
+        fail Error.InvalidAddress
+    }
+    let raw: Vec<u8> = std.enc.hex_decode_vec(body) catch { _ => fail Error.InvalidAddress }
+    if raw.len() != 20 {
+        fail Error.InvalidAddress
+    }
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        out[i] = raw[i]
+    }
+    Address { bytes: out }
+}
+
+pub fn Address.to_hex(a: Address) -> str {
+    let s: str = "0x"
+    s.push(std.enc.hex_str(a.bytes))
+    s
+}
+
+impl std.Show for Address {
+    pub fn show(a: Address, mut out: str) {
+        out.push("0x")
+        out.push(std.enc.hex_str(a.bytes))
+    }
+}
+
+/// EIP-712 Domain Separator parameters (standard USDC EIP-3009 domain).
+@derive(Eq, Show)
+pub struct Eip712Domain {
+    pub name: str
+    pub version: str
+    pub chain_id: u64
+    pub verifying_contract: Address
+}
+
+/// Canonical USDC Base Mainnet EIP-712 domain (`chainId: 8453`).
+pub fn Eip712Domain.usdc_base_mainnet() -> Eip712Domain fails { Error } {
+    Eip712Domain {
+        name: "USD Coin",
+        version: "2",
+        chain_id: 8453,
+        verifying_contract: Address.from_hex("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?,
+    }
+}
+
+/// Canonical USDC Base Sepolia EIP-712 domain (`chainId: 84532`).
+pub fn Eip712Domain.usdc_base_sepolia() -> Eip712Domain fails { Error } {
+    Eip712Domain {
+        name: "USDC",
+        version: "2",
+        chain_id: 84532,
+        verifying_contract: Address.from_hex("0x036CbD53842c5426634e7929541eC2318f3dCF7e")?,
+    }
+}
+
+/// EIP-3009 `TransferWithAuthorization` payload signed offline by the payer.
+@derive(Copy, Eq, Show)
+pub struct TransferWithAuthorization {
+    pub from: Address
+    pub to: Address
+    pub value: u64
+    pub valid_after: u64
+    pub valid_before: u64
+    pub nonce: [u8; 32]
+}
+
+priv fn push_abi_u64(mut out: std.bytes.Bytes, v: u64) {
+    for _ in 0..24 {
+        out.push_byte(0u8)
+    }
+    out.push_u64_be(v)
+}
+
+priv fn push_abi_address(mut out: std.bytes.Bytes, a: Address) {
+    for _ in 0..12 {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(a.bytes)
+}
+
+/// Computes `keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")`.
+pub fn eip712_domain_typehash() -> [u8; 32] {
+    std.crypto.keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
+}
+
+/// Computes `keccak256("TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)")`.
+pub fn eip3009_typehash() -> [u8; 32] {
+    std.crypto.keccak256(b"TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)")
+}
+
+/// Computes the 32-byte EIP-712 `domainSeparator`.
+pub fn Eip712Domain.separator(d: Eip712Domain) -> [u8; 32] {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
+    buf.push_bytes(eip712_domain_typehash())
+    buf.push_bytes(std.crypto.keccak256(d.name))
+    buf.push_bytes(std.crypto.keccak256(d.version))
+    push_abi_u64(mut buf, d.chain_id)
+    push_abi_address(mut buf, d.verifying_contract)
+    std.crypto.keccak256(buf)
+}
+
+/// Computes the 32-byte EIP-3009 `structHash`.
+pub fn TransferWithAuthorization.struct_hash(a: TransferWithAuthorization) -> [u8; 32] {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(224)
+    buf.push_bytes(eip3009_typehash())
+    push_abi_address(mut buf, a.from)
+    push_abi_address(mut buf, a.to)
+    push_abi_u64(mut buf, a.value)
+    push_abi_u64(mut buf, a.valid_after)
+    push_abi_u64(mut buf, a.valid_before)
+    buf.push_bytes(a.nonce)
+    std.crypto.keccak256(buf)
+}
+
+/// Computes the EIP-712 signing digest `keccak256(0x19 || 0x01 || domainSeparator || structHash)`.
+pub fn eip3009_signing_digest(domain: Eip712Domain, auth: TransferWithAuthorization) -> [u8; 32] {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+    buf.push_byte(0x19u8)
+    buf.push_byte(0x01u8)
+    buf.push_bytes(domain.separator())
+    buf.push_bytes(auth.struct_hash())
+    std.crypto.keccak256(buf)
+}
+
+/// Signs an EIP-3009 authorization offline (`caps: []` — compiler-proven zero network/disk access).
+/// Rejects if the private key's derived address does not match `auth.from`.
+pub fn sign_authorization(
+    priv_key: [u8; 32],
+    domain: Eip712Domain,
+    auth: TransferWithAuthorization,
+) -> Signature fails { Error } {
+    let signer: Address = address_from_private_key(priv_key)?
+    if signer != auth.from {
+        fail Error.SignerMismatch
+    }
+    let digest: [u8; 32] = eip3009_signing_digest(domain, auth)
+    sign_digest(priv_key, digest)?
+}
+
+/// Signs an EIP-3009 authorization using a volatile-zeroed `std.crypto.Secret<[u8; 32]>`.
+pub fn sign_authorization_secret(
+    secret: std.crypto.Secret<[u8; 32]>,
+    domain: Eip712Domain,
+    auth: TransferWithAuthorization,
+) -> Signature fails { Error } {
+    let signer: Address = address_from_secret(secret)?
+    if signer != auth.from {
+        fail Error.SignerMismatch
+    }
+    let digest: [u8; 32] = eip3009_signing_digest(domain, auth)
+    sign_digest_secret(secret, digest)?
+}
+
+/// Verifies an EIP-3009 authorization signature and validity time window `[valid_after, valid_before]`
+/// against a caller-supplied deterministic Unix timestamp `now_unix` (zero `.Clock` capability!).
+pub fn verify_authorization(
+    domain: Eip712Domain,
+    auth: TransferWithAuthorization,
+    sig: Signature,
+    now_unix: u64,
+) fails { Error } {
+    if now_unix <= auth.valid_after {
+        fail Error.AuthorizationNotYetValid
+    }
+    if now_unix >= auth.valid_before {
+        fail Error.AuthorizationExpired
+    }
+    let digest: [u8; 32] = eip3009_signing_digest(domain, auth)
+    let recovered: Address = recover_address(digest, sig)?
+    if recovered != auth.from {
+        fail Error.SignerMismatch
+    }
+}

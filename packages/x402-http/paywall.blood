@@ -1,0 +1,70 @@
+namespace x402_http
+
+/// Server-side paywall policy advertising accepted x402 payment requirements.
+@derive(Eq, Show)
+pub struct PaywallPolicy {
+    pub requirements: x402_core.PaymentRequirements
+}
+
+/// Builds a standards-compliant `402 Payment Required` HTTP response carrying both
+/// the JSON body and the Base64 `PAYMENT-REQUIRED` header.
+pub fn payment_required_response(policy: PaywallPolicy, reason: str) -> HttpResponse {
+    let body_obj: x402_core.PaymentRequiredResponse = x402_core.PaymentRequiredResponse {
+        x402_version: x402_core.X402_VERSION,
+        error: reason.clone(),
+        accepts: [policy.requirements.clone()],
+    }
+    let body_json: str = std.json.encode(body_obj)
+    let hdr_val: str = x402_core.encode_required_header(body_obj)
+    HttpResponse {
+        status: 402u16,
+        headers: [
+            HttpHeader { name: "Content-Type", value: "application/json" },
+            HttpHeader { name: x402_core.HEADER_PAYMENT_REQUIRED, value: hdr_val },
+        ],
+        body: body_json,
+    }
+}
+
+/// Server-side x402 paywall middleware:
+/// 1. If `X-PAYMENT` header is absent -> returns `402 Payment Required`.
+/// 2. Decodes `X-PAYMENT` via `x402_core` (`caps: []`).
+/// 3. Verifies & settles via `Facilitator`.
+/// 4. Invokes `on_paid(payer_address)` and attaches `X-PAYMENT-RESPONSE` settlement header.
+pub fn serve_paywalled(
+    req: HttpRequest,
+    policy: PaywallPolicy,
+    now_unix: u64,
+    on_paid: (x402_core.Address) -> HttpResponse,
+) -> HttpResponse needs { Facilitator } {
+    let raw_hdr: str = match req.header_value(x402_core.HEADER_X_PAYMENT) {
+        .Some(v) => v
+        .None => return payment_required_response(policy, "Payment required")
+    }
+    let payment: x402_core.PaymentPayload = x402_core.decode_payment_header(raw_hdr) catch {
+        e => return payment_required_response(policy, "Invalid X-PAYMENT header: $e")
+    }
+    let settlement: x402_core.SettlementResponse = Facilitator.settle(
+        payment,
+        policy.requirements,
+        now_unix,
+    ) catch {
+        e => return payment_required_response(policy, "Payment verification or settlement failed: $e")
+    }
+    if !settlement.success {
+        return payment_required_response(policy, "Payment settlement rejected")
+    }
+    let payer: x402_core.Address = x402_core.Address.from_hex(settlement.payer) catch {
+        e => return payment_required_response(policy, "Invalid payer returned by facilitator: $e")
+    }
+    let resp: HttpResponse = on_paid(payer)
+    let receipt_json: str = std.json.encode(settlement)
+    let receipt_b64: str = std.enc.base64_str(receipt_json, std.enc.Base64.Standard)
+    let headers: Vec<HttpHeader> = resp.headers.clone()
+    headers.push(HttpHeader { name: x402_core.HEADER_X_PAYMENT_RESPONSE, value: receipt_b64 })
+    HttpResponse {
+        status: resp.status,
+        headers,
+        body: resp.body.clone(),
+    }
+}
