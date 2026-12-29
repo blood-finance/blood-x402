@@ -166,18 +166,34 @@ pub fn sign_authorization_secret(
     sign_digest_secret(secret, digest)?
 }
 
-/// Verifies an EIP-3009 authorization signature and validity time window `[valid_after, valid_before]`
-/// against a caller-supplied deterministic Unix timestamp `now_unix` (zero `.Clock` capability!).
+/// Verifies an EIP-3009 authorization signature and open validity interval `(valid_after, valid_before)`
+/// against a caller-supplied deterministic Unix timestamp `now_unix` and safety `expiry_margin_seconds`
+/// (zero `.Clock` capability!). Matches EIP-3009's `block.timestamp > validAfter && block.timestamp < validBefore`.
 pub fn verify_authorization(
     domain: Eip712Domain,
     auth: TransferWithAuthorization,
     sig: Signature,
     now_unix: u64,
 ) fails { Error } {
+    verify_authorization_with_margin(domain, auth, sig, now_unix, 0)?
+}
+
+/// Verifies an EIP-3009 authorization requiring `now_unix + expiry_margin_seconds < valid_before`
+/// so short-lived authorizations do not expire before on-chain settlement lands.
+pub fn verify_authorization_with_margin(
+    domain: Eip712Domain,
+    auth: TransferWithAuthorization,
+    sig: Signature,
+    now_unix: u64,
+    expiry_margin_seconds: u64,
+) fails { Error } {
     if now_unix <= auth.valid_after {
         fail Error.AuthorizationNotYetValid
     }
-    if now_unix >= auth.valid_before {
+    let deadline_check: u64 = now_unix.checked_add(expiry_margin_seconds) catch {
+        _ => fail Error.AuthorizationExpired
+    }
+    if deadline_check >= auth.valid_before {
         fail Error.AuthorizationExpired
     }
     let digest: [u8; 32] = eip3009_signing_digest(domain, auth)

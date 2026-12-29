@@ -123,8 +123,8 @@ priv fn jac_add(p: JacPoint, q: JacPoint) -> JacPoint {
     JacPoint { x: x3, y: y3, z: z3, infinity: false }
 }
 
-/// Scalar multiplication `k * base` on secp256k1.
-pub fn scalar_mul(k: U256, base: AffinePoint) -> AffinePoint {
+/// Scalar multiplication `k * base` on secp256k1 (internal; validates point is on-curve `y^2 = x^3 + 7`).
+priv fn scalar_mul(k: U256, base: AffinePoint) -> AffinePoint {
     let acc: JacPoint = jac_infinity()
     let addend: JacPoint = jac_from_affine(base)
     for bit_idx in 0..256 {
@@ -204,6 +204,23 @@ pub fn address_from_private_key(priv_key: [u8; 32]) -> Address fails { Error } {
     address_from_pubkey(pub_pt)?
 }
 
+priv fn zeroize_bytes_buf(mut b: std.bytes.Bytes) {
+    let n: u64 = b.len()
+    if n > 0 {
+        let s: [u8] = b.slice_mut(0, n)
+        for i in 0..n {
+            s[i] = 0u8
+        }
+    }
+    b.clear()
+}
+
+priv fn zeroize_key32(mut k: [u8; 32]) {
+    for i in 0..32 {
+        k[i] = 0u8
+    }
+}
+
 /// Derives the 20-byte Ethereum address from a `std.crypto.Secret<[u8; 32]>` without exposing it in logs.
 pub fn address_from_secret(secret: std.crypto.Secret<[u8; 32]>) -> Address fails { Error } {
     let raw: [u8] = secret.expose_bytes()
@@ -214,7 +231,9 @@ pub fn address_from_secret(secret: std.crypto.Secret<[u8; 32]>) -> Address fails
     for i in 0..32 {
         key[i] = raw[i]
     }
-    address_from_private_key(key)?
+    let res: Result<Address, Error> = try address_from_private_key(key)
+    zeroize_key32(mut key)
+    res?
 }
 
 pub fn address_from_pubkey(pt: AffinePoint) -> Address fails { Error } {
@@ -253,12 +272,13 @@ priv fn rfc6979_nonce(priv_key: [u8; 32], digest: [u8; 32]) -> U256 fails { Erro
     // Step e: V = HMAC_K(V)
     v = std.crypto.hmac_sha256(k, v)
     // Step f: K = HMAC_K(V || 0x01 || int2octets(x) || bits2octets(h1))
-    msg.clear()
+    zeroize_bytes_buf(mut msg)
     msg.push_bytes(v)
     msg.push_byte(0x01u8)
     msg.push_bytes(priv_key)
     msg.push_bytes(h1)
     k = std.crypto.hmac_sha256(k, msg)
+    zeroize_bytes_buf(mut msg)
     // Step g: V = HMAC_K(V)
     v = std.crypto.hmac_sha256(k, v)
 
@@ -267,18 +287,23 @@ priv fn rfc6979_nonce(priv_key: [u8; 32], digest: [u8; 32]) -> U256 fails { Erro
         v = std.crypto.hmac_sha256(k, v)
         let cand: U256 = U256.from_be_bytes(v)?
         if !cand.is_zero() && U256.lt(cand, SECP256K1_N) {
+            zeroize_key32(mut k)
+            zeroize_key32(mut v)
             return cand
         }
-        msg.clear()
+        zeroize_bytes_buf(mut msg)
         msg.push_bytes(v)
         msg.push_byte(0x00u8)
         k = std.crypto.hmac_sha256(k, msg)
+        zeroize_bytes_buf(mut msg)
         v = std.crypto.hmac_sha256(k, v)
     }
+    zeroize_key32(mut k)
+    zeroize_key32(mut v)
     fail Error.SigningFailed
 }
 
-/// Signs a 32-byte digest deterministically (RFC 6979 + EIP-2 canonical low-S).
+/// Signs a 32-byte digest deterministically (RFC 6979 + EIP-2 canonical low-S, `v` in `{27, 28}`).
 /// Compiles strictly with `caps: []` — zero network, disk, clock, or OS RNG access.
 pub fn sign_digest(priv_key: [u8; 32], digest: [u8; 32]) -> Signature fails { Error } {
     let d: U256 = U256.from_be_bytes(priv_key)?
@@ -288,22 +313,21 @@ pub fn sign_digest(priv_key: [u8; 32], digest: [u8; 32]) -> Signature fails { Er
     let z: U256 = U256.from_be_bytes(digest)?
     let k: U256 = rfc6979_nonce(priv_key, digest)?
     let pt: AffinePoint = generator_mul(k)
-    if pt.infinity {
+    if pt.infinity || U256.gte(pt.x, SECP256K1_N) {
         fail Error.SigningFailed
     }
-    let r: U256 = sc_reduce(pt.x)
+    let r: U256 = pt.x
     if r.is_zero() {
         fail Error.SigningFailed
     }
-    let recid: u8 = (if pt.y.is_odd() { 1u8 } else { 0u8 })
-        | (if U256.gte(pt.x, SECP256K1_N) { 2u8 } else { 0u8 })
+    let recid: u8 = if pt.y.is_odd() { 1u8 } else { 0u8 }
     let k_inv: U256 = sc_inv(k)
     let rd: U256 = sc_mul(r, d)
     let s: U256 = sc_mul(k_inv, sc_add(z, rd))
     if s.is_zero() {
         fail Error.SigningFailed
     }
-    // Enforce EIP-2 low-S canonical form.
+    // Enforce EIP-2 low-S canonical form (`1 <= s <= floor(n/2)`).
     if U256.gt(s, SECP256K1_HALF_N) {
         s = sc_sub(SECP256K1_N, s)
         recid = recid ^ 1u8
@@ -325,13 +349,15 @@ pub fn sign_digest_secret(secret: std.crypto.Secret<[u8; 32]>, digest: [u8; 32])
     for i in 0..32 {
         key[i] = raw[i]
     }
-    sign_digest(key, digest)?
+    let res: Result<Signature, Error> = try sign_digest(key, digest)
+    zeroize_key32(mut key)
+    res?
 }
 
 /// Ethereum `ecrecover`: recovers the signer's 20-byte address from `(digest, signature)`.
-/// Rejects non-canonical high-S signatures (EIP-2) and invalid recovery IDs.
+/// Strictly enforces `v` in `{27, 28}` and EIP-2 canonical low-S (`1 <= s <= floor(n/2)`).
 pub fn recover_address(digest: [u8; 32], sig: Signature) -> Address fails { Error } {
-    if sig.v < 27u8 || sig.v > 30u8 {
+    if sig.v != 27u8 && sig.v != 28u8 {
         fail Error.InvalidSignature
     }
     let recid: u8 = sig.v - 27u8
@@ -343,25 +369,14 @@ pub fn recover_address(digest: [u8; 32], sig: Signature) -> Address fails { Erro
     if s.is_zero() || U256.gt(s, SECP256K1_HALF_N) {
         fail Error.InvalidSignature
     }
-
-    // Reconstruct curve point R from x = r (+ n if recid >= 2) and y parity.
-    let rx: U256 = if (recid & 2u8) != 0u8 {
-        let (x2, carry) = (mod_add(r, SECP256K1_N, SECP256K1_P), 0u64)
-        let _ = carry
-        x2
-    } else {
-        r
-    }
-    if U256.gte(rx, SECP256K1_P) {
-        fail Error.InvalidSignature
-    }
+    let rx: U256 = r
     // y^2 = x^3 + 7 mod p
     let rhs: U256 = fe_add(fe_mul(fe_sqr(rx), rx), U256.from_u64(7))
     let y_cand: U256 = match fe_sqrt(rhs) {
         .Some(y) => y
         .None => fail Error.InvalidSignature
     }
-    let want_odd: bool = (recid & 1u8) == 1u8
+    let want_odd: bool = recid == 1u8
     let ry: U256 = if y_cand.is_odd() == want_odd { y_cand } else { fe_neg(y_cand) }
     let r_pt: AffinePoint = AffinePoint { x: rx, y: ry, infinity: false }
 

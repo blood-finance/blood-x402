@@ -1,57 +1,81 @@
 namespace x402_http
 
-/// Configuration for a spend-capped autonomous x402 HTTP client.
+/// Configuration for a spend-capped autonomous x402 v1 client bound strictly to a `TrustedAssetPolicy`.
 @derive(Eq, Show)
 pub struct AgentClientConfig {
-    /// Hard ceiling (atomic token units, e.g., 50_000 = $0.05 USDC) the agent may sign per request.
-    pub max_amount_atomic: u64
-    /// Allowed network identifier (e.g., `"base"` or `"base-sepolia"`).
-    pub allowed_network: str
+    pub asset_policy: x402_core.TrustedAssetPolicy
 }
 
-/// Sends an HTTP request through `HttpTransport`; if the server responds `402 Payment Required`:
-/// 1. Parses the `PAYMENT-REQUIRED` challenge.
-/// 2. Selects a matching requirement on `cfg.allowed_network`.
-/// 3. Enforces `cfg.max_amount_atomic` spend cap and signs offline in `x402_core` (`caps: []`).
-/// 4. Retries the original request with the signed `X-PAYMENT` header attached.
+/// Sends an HTTP request through `HttpTransport`; on `402 Payment Required`:
+/// 1. Decodes canonical x402 v1 camelCase JSON (`accepts` bounded to `MAX_ACCEPT_OFFERS`).
+/// 2. Scans ALL offers matching `scheme == "exact"`, `network`, `resource == req.url`,
+///    trusted `asset`, trusted EIP-712 `extra`, AND `amount <= max_amount_atomic`
+///    (so an expensive first offer never blocks an affordable secondary offer!).
+/// 3. Delegates signing to `OfflineSigner` (private key never enters `.Net`-capable client code!).
+/// 4. Retries with `X-PAYMENT` and returns `FetchOutcome` preserving any `X-PAYMENT-RESPONSE` receipt
+///    and signed nonce regardless of application status code.
 pub fn fetch_with_x402(
     req: HttpRequest,
     config: AgentClientConfig,
-    priv_key: [u8; 32],
     now_unix: u64,
     nonce: [u8; 32],
-) -> HttpResponse needs { HttpTransport } fails { HttpError } {
+) -> FetchOutcome needs { HttpTransport, OfflineSigner } fails { HttpError } {
     let first: HttpResponse = HttpTransport.send(req)?
     if first.status != 402u16 {
-        return first
+        return FetchOutcome { response: first }
     }
-    let required: x402_core.PaymentRequiredResponse = match first.header_value(x402_core.HEADER_PAYMENT_REQUIRED) {
-        .Some(hdr_val) => x402_core.decode_required_header(hdr_val) catch { e => fail HttpError.Core(e) }
-        .None => std.json.decode<x402_core.PaymentRequiredResponse>(first.body) catch {
-            _ => fail HttpError.Core(x402_core.Error.InvalidJson)
-        }
-    }
-    let chosen: Option<x402_core.PaymentRequirements> = .None
-    for item in required.accepts {
-        if item.scheme == x402_core.SCHEME_EXACT && item.network == config.allowed_network {
-            chosen = .Some(item.clone())
-            break
-        }
-    }
-    let accept: x402_core.PaymentRequirements = match chosen {
-        .Some(r) => r
-        .None => fail HttpError.NoAcceptableRequirement
-    }
-    // Sign strictly offline inside zero-capability `x402_core` with hard spend-cap enforcement.
-    let payment: x402_core.PaymentPayload = x402_core.create_signed_payment(
-        priv_key,
-        accept,
-        config.max_amount_atomic,
-        now_unix,
-        nonce,
-    ) catch {
+    let required: x402_core.PaymentRequiredResponse = x402_core.decode_payment_required_json(first.body) catch {
         e => fail HttpError.Core(e)
     }
+
+    // Evaluate ALL offers: prefer the first offer matching network/asset/domain/resource AND <= max_amount_atomic.
+    let chosen: Option<x402_core.PaymentRequirements> = .None
+    let saw_matching_asset_over_cap: bool = false
+    for item in required.accepts {
+        if item.scheme != x402_core.SCHEME_EXACT || item.network != config.asset_policy.network {
+            continue
+        }
+        if item.resource != req.url {
+            continue
+        }
+        let asset_res: Result<x402_core.Address, x402_core.Error> = try x402_core.Address.from_hex(item.asset)
+        let asset_ok: bool = match asset_res {
+            .Ok(a) => a == config.asset_policy.domain.verifying_contract
+            .Err(_) => false
+        }
+        if !asset_ok
+            || item.extra.name != config.asset_policy.domain.name
+            || item.extra.version != config.asset_policy.domain.version
+        {
+            continue
+        }
+        let amt_res: Result<u64, x402_core.Error> = try x402_core.parse_canonical_u64(item.max_amount_required)
+        if amt_res is .Ok(amt) {
+            if amt <= config.asset_policy.max_amount_atomic {
+                chosen = .Some(item.clone())
+                break
+            } else {
+                saw_matching_asset_over_cap = true
+            }
+        }
+    }
+
+    let accept: x402_core.PaymentRequirements = match chosen {
+        .Some(r) => r
+        .None => {
+            if saw_matching_asset_over_cap {
+                fail HttpError.Core(x402_core.Error.SpendLimitExceeded)
+            }
+            fail HttpError.NoAcceptableRequirement
+        }
+    }
+
+    let payment: x402_core.PaymentPayload = OfflineSigner.sign_payment(
+        accept,
+        config.asset_policy,
+        now_unix,
+        nonce,
+    )?
     let x_payment_val: str = x402_core.encode_payment_header(payment)
     let retry_headers: Vec<HttpHeader> = req.headers.clone()
     retry_headers.push(HttpHeader { name: x402_core.HEADER_X_PAYMENT, value: x_payment_val })
@@ -62,8 +86,14 @@ pub fn fetch_with_x402(
         body: req.body.clone(),
     }
     let second: HttpResponse = HttpTransport.send(paid_req)?
-    if second.status == 402u16 {
-        fail HttpError.PaymentNotAccepted(second.status)
+    let settlement: Option<x402_core.SettlementResponse> = match second.header_value(x402_core.HEADER_X_PAYMENT_RESPONSE) {
+        .Some(hdr_val) => (try x402_core.decode_settlement_header(hdr_val)).ok()
+        .None => .None
     }
-    second
+    FetchOutcome {
+        response: second,
+        signed_nonce_hex: payment.payload.authorization.nonce,
+        signed_amount: payment.payload.authorization.value,
+        settlement,
+    }
 }

@@ -67,58 +67,47 @@ pub enum HttpError {
     TransportFailed(str)
     FacilitatorRejected(str)
     NoAcceptableRequirement
-    PaymentNotAccepted(u16)
+    ReplayDetected
+}
+
+/// Outcome returned by `fetch_with_x402`: preserves both the HTTP response AND any signed/settled
+/// payment metadata so callers never lose reconciliation data if an upstream app returns 402/5xx after settlement.
+@derive(Eq, Show)
+pub struct FetchOutcome {
+    pub response: HttpResponse
+    pub signed_nonce_hex: str = ""
+    pub signed_amount: str = ""
+    pub settlement: Option<x402_core.SettlementResponse> = .None
+}
+
+/// Swappable offline signing service so raw private key bytes NEVER pass through `.Net`-capable client functions.
+pub service OfflineSigner {
+    fn sign_payment(
+        req: x402_core.PaymentRequirements,
+        policy: x402_core.TrustedAssetPolicy,
+        now_unix: u64,
+        nonce: [u8; 32],
+    ) -> x402_core.PaymentPayload fails { HttpError }
 }
 
 /// Swappable x402 facilitator service (`/verify` and `/settle`).
-/// Production layers talk to a remote facilitator over `std.sys.Net`;
-/// `Facilitator.OfflineVerifier` performs full local EIP-3009 cryptographic verification for tests.
+/// Production layers talk to a remote facilitator over `std.sys.Net` and verify on-chain balances & settlement.
+/// Note: Test-only offline mock layers live strictly inside test files so no unbacked settlement layer can be
+/// accidentally wired in production.
 pub service Facilitator {
     fn verify(
         payment: x402_core.PaymentPayload,
         req: x402_core.PaymentRequirements,
+        domain: x402_core.Eip712Domain,
         now_unix: u64,
     ) -> x402_core.Address fails { HttpError }
 
     fn settle(
         payment: x402_core.PaymentPayload,
         req: x402_core.PaymentRequirements,
+        domain: x402_core.Eip712Domain,
         now_unix: u64,
     ) -> x402_core.SettlementResponse fails { HttpError }
-}
-
-/// Local cryptographic facilitator layer: verifies EIP-712/EIP-3009 signatures using `x402_core`
-/// and produces deterministic synthetic settlement receipts for offline testing.
-pub layer Facilitator.LocalVerifier: Facilitator {
-    fn verify(
-        payment: x402_core.PaymentPayload,
-        req: x402_core.PaymentRequirements,
-        now_unix: u64,
-    ) -> x402_core.Address fails { HttpError } {
-        x402_core.verify_payment_payload(payment, req, now_unix) catch {
-            e => fail HttpError.Core(e)
-        }
-    }
-
-    fn settle(
-        payment: x402_core.PaymentPayload,
-        req: x402_core.PaymentRequirements,
-        now_unix: u64,
-    ) -> x402_core.SettlementResponse fails { HttpError } {
-        let payer: x402_core.Address = x402_core.verify_payment_payload(payment, req, now_unix) catch {
-            e => fail HttpError.Core(e)
-        }
-        let tx_digest: [u8; 32] = std.crypto.keccak256(payment.payload.signature)
-        let tx_hash: str = "0x"
-        tx_hash.push(std.enc.hex_32(tx_digest))
-        x402_core.SettlementResponse {
-            success: true,
-            tx_hash,
-            network: req.network.clone(),
-            payer: payer.to_hex(),
-            error_reason: "",
-        }
-    }
 }
 
 /// Swappable HTTP transport service for agentic x402 clients.

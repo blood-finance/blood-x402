@@ -1,11 +1,11 @@
 namespace x402_core
 
-/// Standard HTTP headers defined by the x402 payment protocol.
-pub const HEADER_PAYMENT_REQUIRED: str = "PAYMENT-REQUIRED"
+/// Standard x402 v1 HTTP headers.
 pub const HEADER_X_PAYMENT: str = "X-PAYMENT"
 pub const HEADER_X_PAYMENT_RESPONSE: str = "X-PAYMENT-RESPONSE"
 pub const X402_VERSION: u64 = 1
 pub const SCHEME_EXACT: str = "exact"
+pub const MAX_ACCEPT_OFFERS: u64 = 32
 
 /// Recoverable domain, cryptographic, and wire-format errors for `x402_core`.
 @derive(Copy, Eq, Show)
@@ -28,35 +28,46 @@ pub enum Error {
     RecipientMismatch
     NetworkMismatch
     AssetMismatch
+    DomainMismatch
     InsufficientAmount
+    ResourceMismatch
+    TimeoutOverflow
+    TooManyOffers
 }
 
-/// Payment requirements advertised by a `402 Payment Required` server.
-@derive(Eq, Show, std.Json)
+/// Standard x402 v1 `extra` EIP-712 token metadata (`{ "name": "USD Coin", "version": "2" }`).
+@derive(Eq, Show)
+pub struct RequirementExtra {
+    pub name: str
+    pub version: str
+}
+
+/// Payment requirements advertised by a `402 Payment Required` server (x402 v1 schema).
+/// Contains NO default mainnet chain/asset values — callers must verify against a `TrustedAssetPolicy`.
+@derive(Eq, Show)
 pub struct PaymentRequirements {
     pub scheme: str
     pub network: str
     pub max_amount_required: str
     pub resource: str
     pub description: str = ""
+    pub mime_type: str = ""
     pub pay_to: str
+    pub max_timeout_seconds: u64
     pub asset: str
-    pub max_timeout_seconds: u64 = 60
-    pub asset_name: str = "USD Coin"
-    pub asset_version: str = "2"
-    pub chain_id: u64 = 8453
+    pub extra: RequirementExtra
 }
 
-/// Top-level `402 Payment Required` JSON body / `PAYMENT-REQUIRED` header payload.
-@derive(Eq, Show, std.Json)
+/// Top-level x402 v1 `402 Payment Required` JSON body.
+@derive(Eq, Show)
 pub struct PaymentRequiredResponse {
     pub x402_version: u64
-    pub error: str = "Payment required"
+    pub error: str
     pub accepts: Vec<PaymentRequirements>
 }
 
-/// EIP-3009 authorization fields serialized inside the x402 exact-scheme payment payload.
-@derive(Eq, Show, std.Json)
+/// EIP-3009 authorization fields serialized inside the x402 v1 exact-scheme payment payload.
+@derive(Eq, Show)
 pub struct ExactEvmAuthorization {
     pub from: str
     pub to: str
@@ -67,14 +78,14 @@ pub struct ExactEvmAuthorization {
 }
 
 /// Exact-scheme EVM payload (`signature` + `authorization`).
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show)
 pub struct ExactEvmPayload {
     pub signature: str
     pub authorization: ExactEvmAuthorization
 }
 
-/// Signed client payment payload encoded as Base64 in the `X-PAYMENT` HTTP header.
-@derive(Eq, Show, std.Json)
+/// Signed client payment payload encoded as Base64 JSON in the `X-PAYMENT` HTTP header.
+@derive(Eq, Show)
 pub struct PaymentPayload {
     pub x402_version: u64
     pub scheme: str
@@ -82,20 +93,243 @@ pub struct PaymentPayload {
     pub payload: ExactEvmPayload
 }
 
-/// Settlement receipt returned by the server in `X-PAYMENT-RESPONSE`.
-@derive(Eq, Show, std.Json)
+/// Standard x402 v1 settlement receipt encoded as Base64 JSON in `X-PAYMENT-RESPONSE`.
+/// Uses official v1 wire fields: `success`, `transaction`, `network`, `payer`, optional `errorReason`.
+@derive(Eq, Show)
 pub struct SettlementResponse {
     pub success: bool
-    pub tx_hash: str = ""
+    pub transaction: str
     pub network: str
-    pub payer: str = ""
+    pub payer: str
     pub error_reason: str = ""
 }
 
-/// Encodes a `PaymentPayload` as Base64 JSON for the `X-PAYMENT` header.
+/// Caller-trusted client policy binding the spend cap to ONE explicit `(network, Eip712Domain)`!
+/// Prevents rogue 402 servers from substituting an arbitrary asset, chain ID, or EIP-712 domain.
+@derive(Eq, Show)
+pub struct TrustedAssetPolicy {
+    pub network: str
+    pub domain: Eip712Domain
+    pub max_amount_atomic: u64
+    pub max_validity_seconds: u64 = 300
+}
+
+/// Strict canonical non-negative decimal integer parser matching `^(0|[1-9][0-9]*)$`.
+pub fn parse_canonical_u64(s: str) -> u64 fails { Error } {
+    let b: [u8] = s
+    if b.len() == 0 {
+        fail Error.InvalidAmount
+    }
+    if b.len() > 1 && b[0] == '0' {
+        fail Error.InvalidAmount
+    }
+    let v: u64 = 0
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch < '0' || ch > '9' {
+            fail Error.InvalidAmount
+        }
+        let v10: u64 = v.checked_mul(10) catch { _ => fail Error.InvalidAmount }
+        v = v10.checked_add((ch - '0').to_u64()) catch { _ => fail Error.InvalidAmount }
+    }
+    v
+}
+
+pub fn format_u64(v: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+/// Encodes `PaymentRequiredResponse` to canonical x402 v1 camelCase JSON.
+pub fn encode_payment_required_json(r: PaymentRequiredResponse) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"x402Version\":")
+    out.push_u64(r.x402_version)
+    out.push_str(",\"error\":")
+    push_json_str(mut out, r.error)
+    out.push_str(",\"accepts\":[")
+    for i in 0..r.accepts.len() {
+        if i > 0 { out.push_byte(',') }
+        let a: PaymentRequirements = r.accepts[i].clone()
+        out.push_str("{\"scheme\":")
+        push_json_str(mut out, a.scheme)
+        out.push_str(",\"network\":")
+        push_json_str(mut out, a.network)
+        out.push_str(",\"maxAmountRequired\":")
+        push_json_str(mut out, a.max_amount_required)
+        out.push_str(",\"resource\":")
+        push_json_str(mut out, a.resource)
+        out.push_str(",\"description\":")
+        push_json_str(mut out, a.description)
+        out.push_str(",\"mimeType\":")
+        push_json_str(mut out, a.mime_type)
+        out.push_str(",\"payTo\":")
+        push_json_str(mut out, a.pay_to)
+        out.push_str(",\"maxTimeoutSeconds\":")
+        out.push_u64(a.max_timeout_seconds)
+        out.push_str(",\"asset\":")
+        push_json_str(mut out, a.asset)
+        out.push_str(",\"extra\":{\"name\":")
+        push_json_str(mut out, a.extra.name)
+        out.push_str(",\"version\":")
+        push_json_str(mut out, a.extra.version)
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+/// Decodes a canonical x402 v1 camelCase `402 Payment Required` JSON body.
+pub fn decode_payment_required_json(json_str: str) -> PaymentRequiredResponse fails { Error } {
+    let cur: std.json.Cursor = std.json.Cursor.new(json_str)
+    let v_cur: std.json.Cursor = cur.field("x402Version") catch { _ => fail Error.InvalidJson }
+    let x402_version: u64 = v_cur.as_u64() catch { _ => fail Error.InvalidJson }
+    if x402_version != X402_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    let err_msg: str = opt_json_str(cur, "error")?
+    let accepts_cur: std.json.Cursor = cur.field("accepts") catch { _ => fail Error.InvalidJson }
+    let accepts: Vec<PaymentRequirements> = []
+    let elem_cur: std.json.Cursor = accepts_cur
+    loop {
+        let next_res: Result<Option<std.json.Cursor>, std.json.Bad> = try elem_cur.next_elem()
+        let item: std.json.Cursor = match next_res {
+            .Ok(.Some(ic)) => ic
+            .Ok(.None) => break
+            .Err(_) => fail Error.InvalidJson
+        }
+        if accepts.len() >= MAX_ACCEPT_OFFERS {
+            fail Error.TooManyOffers
+        }
+        let scheme: str = req_json_str(item, "scheme")?
+        let network: str = req_json_str(item, "network")?
+        let max_amount_required: str = req_json_str(item, "maxAmountRequired")?
+        let resource: str = req_json_str(item, "resource")?
+        let description: str = opt_json_str(item, "description")?
+        let mime_type: str = opt_json_str(item, "mimeType")?
+        let pay_to: str = req_json_str(item, "payTo")?
+        let mt_cur: std.json.Cursor = item.field("maxTimeoutSeconds") catch { _ => fail Error.InvalidJson }
+        let max_timeout_seconds: u64 = mt_cur.as_u64() catch { _ => fail Error.InvalidJson }
+        let asset: str = req_json_str(item, "asset")?
+        let extra_cur: std.json.Cursor = item.field("extra") catch { _ => fail Error.InvalidJson }
+        let extra_name: str = req_json_str(extra_cur, "name")?
+        let extra_version: str = req_json_str(extra_cur, "version")?
+        accepts.push(PaymentRequirements {
+            scheme,
+            network,
+            max_amount_required,
+            resource,
+            description,
+            mime_type,
+            pay_to,
+            max_timeout_seconds,
+            asset,
+            extra: RequirementExtra { name: extra_name, version: extra_version },
+        })
+    }
+    PaymentRequiredResponse { x402_version, error: err_msg, accepts }
+}
+
+/// Encodes `PaymentPayload` to canonical x402 v1 camelCase JSON.
+pub fn encode_payment_payload_json(p: PaymentPayload) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"x402Version\":")
+    out.push_u64(p.x402_version)
+    out.push_str(",\"scheme\":")
+    push_json_str(mut out, p.scheme)
+    out.push_str(",\"network\":")
+    push_json_str(mut out, p.network)
+    out.push_str(",\"payload\":{\"signature\":")
+    push_json_str(mut out, p.payload.signature)
+    out.push_str(",\"authorization\":{\"from\":")
+    push_json_str(mut out, p.payload.authorization.from)
+    out.push_str(",\"to\":")
+    push_json_str(mut out, p.payload.authorization.to)
+    out.push_str(",\"value\":")
+    push_json_str(mut out, p.payload.authorization.value)
+    out.push_str(",\"validAfter\":")
+    push_json_str(mut out, p.payload.authorization.valid_after)
+    out.push_str(",\"validBefore\":")
+    push_json_str(mut out, p.payload.authorization.valid_before)
+    out.push_str(",\"nonce\":")
+    push_json_str(mut out, p.payload.authorization.nonce)
+    out.push_str("}}}")
+    out.to_str() ?? "{}"
+}
+
+/// Decodes a canonical x402 v1 camelCase `PaymentPayload` JSON string.
+pub fn decode_payment_payload_json(json_str: str) -> PaymentPayload fails { Error } {
+    let cur: std.json.Cursor = std.json.Cursor.new(json_str)
+    let v_cur: std.json.Cursor = cur.field("x402Version") catch { _ => fail Error.InvalidJson }
+    let x402_version: u64 = v_cur.as_u64() catch { _ => fail Error.InvalidJson }
+    if x402_version != X402_VERSION {
+        fail Error.UnsupportedVersion
+    }
+    let scheme: str = req_json_str(cur, "scheme")?
+    if scheme != SCHEME_EXACT {
+        fail Error.UnsupportedScheme
+    }
+    let network: str = req_json_str(cur, "network")?
+    let p_cur: std.json.Cursor = cur.field("payload") catch { _ => fail Error.InvalidJson }
+    let signature: str = req_json_str(p_cur, "signature")?
+    let a_cur: std.json.Cursor = p_cur.field("authorization") catch { _ => fail Error.InvalidJson }
+    PaymentPayload {
+        x402_version,
+        scheme,
+        network,
+        payload: ExactEvmPayload {
+            signature,
+            authorization: ExactEvmAuthorization {
+                from: req_json_str(a_cur, "from")?,
+                to: req_json_str(a_cur, "to")?,
+                value: req_json_str(a_cur, "value")?,
+                valid_after: req_json_str(a_cur, "validAfter")?,
+                valid_before: req_json_str(a_cur, "validBefore")?,
+                nonce: req_json_str(a_cur, "nonce")?,
+            },
+        },
+    }
+}
+
+/// Encodes `SettlementResponse` to canonical x402 v1 JSON (`transaction`, optional `errorReason`).
+pub fn encode_settlement_json(s: SettlementResponse) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"success\":")
+    out.push_str(if s.success { "true" } else { "false" })
+    out.push_str(",\"transaction\":")
+    push_json_str(mut out, s.transaction)
+    out.push_str(",\"network\":")
+    push_json_str(mut out, s.network)
+    out.push_str(",\"payer\":")
+    push_json_str(mut out, s.payer)
+    if !s.error_reason.is_empty() {
+        out.push_str(",\"errorReason\":")
+        push_json_str(mut out, s.error_reason)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Decodes a canonical x402 v1 `SettlementResponse` JSON string.
+pub fn decode_settlement_json(json_str: str) -> SettlementResponse fails { Error } {
+    let cur: std.json.Cursor = std.json.Cursor.new(json_str)
+    let s_cur: std.json.Cursor = cur.field("success") catch { _ => fail Error.InvalidJson }
+    let success: bool = s_cur.as_bool() catch { _ => fail Error.InvalidJson }
+    let transaction: str = req_json_str(cur, "transaction")?
+    let network: str = req_json_str(cur, "network")?
+    let payer: str = opt_json_str(cur, "payer")?
+    let error_reason: str = opt_json_str(cur, "errorReason")?
+    SettlementResponse { success, transaction, network, payer, error_reason }
+}
+
+/// Encodes a `PaymentPayload` as Base64 x402 v1 JSON for the `X-PAYMENT` header.
 pub fn encode_payment_header(p: PaymentPayload) -> str {
-    let json: str = std.json.encode(p)
-    std.enc.base64_str(json, std.enc.Base64.Standard)
+    std.enc.base64_str(encode_payment_payload_json(p), std.enc.Base64.Standard)
 }
 
 /// Decodes a Base64-encoded `X-PAYMENT` header into a typed `PaymentPayload`.
@@ -104,31 +338,21 @@ pub fn decode_payment_header(header_val: str) -> PaymentPayload fails { Error } 
         _ => fail Error.InvalidHeader
     }
     let json_str: str = std.text.from_utf8(raw) catch { _ => fail Error.InvalidHeader }
-    let payload: PaymentPayload = std.json.decode<PaymentPayload>(json_str) catch {
-        _ => fail Error.InvalidJson
-    }
-    if payload.x402_version != X402_VERSION {
-        fail Error.UnsupportedVersion
-    }
-    if payload.scheme != SCHEME_EXACT {
-        fail Error.UnsupportedScheme
-    }
-    payload
+    decode_payment_payload_json(json_str)?
 }
 
-/// Encodes a `PaymentRequiredResponse` as Base64 JSON for the `PAYMENT-REQUIRED` header.
-pub fn encode_required_header(req: PaymentRequiredResponse) -> str {
-    let json: str = std.json.encode(req)
-    std.enc.base64_str(json, std.enc.Base64.Standard)
+/// Encodes a `SettlementResponse` as Base64 x402 v1 JSON for the `X-PAYMENT-RESPONSE` header.
+pub fn encode_settlement_header(s: SettlementResponse) -> str {
+    std.enc.base64_str(encode_settlement_json(s), std.enc.Base64.Standard)
 }
 
-/// Decodes a Base64 `PAYMENT-REQUIRED` header.
-pub fn decode_required_header(header_val: str) -> PaymentRequiredResponse fails { Error } {
+/// Decodes a Base64-encoded `X-PAYMENT-RESPONSE` header.
+pub fn decode_settlement_header(header_val: str) -> SettlementResponse fails { Error } {
     let raw: Vec<u8> = std.enc.base64_decode_vec(header_val, std.enc.Base64.Standard) catch {
         _ => fail Error.InvalidHeader
     }
     let json_str: str = std.text.from_utf8(raw) catch { _ => fail Error.InvalidHeader }
-    std.json.decode<PaymentRequiredResponse>(json_str) catch { _ => fail Error.InvalidJson }
+    decode_settlement_json(json_str)?
 }
 
 /// Parses a `0x`-prefixed or bare 32-byte hex nonce.
@@ -152,39 +376,65 @@ pub fn parse_nonce_hex(hex_str: str) -> [u8; 32] fails { Error } {
     out
 }
 
-pub fn format_u64(v: u64) -> str {
-    let s: str = ""
-    std.text.push_u64(mut s, v)
-    s
+priv fn req_json_str(cur: std.json.Cursor, key: str) -> str fails { Error } {
+    let f: std.json.Cursor = cur.field(key) catch { _ => fail Error.InvalidJson }
+    f.as_str() catch { _ => fail Error.InvalidJson }
 }
 
-/// Builds and signs a complete x402 `PaymentPayload` offline (`caps: []`), enforcing a hard
-/// `max_amount_atomic` spend cap so autonomous agents cannot be drained by malicious 402 servers.
+priv fn opt_json_str(cur: std.json.Cursor, key: str) -> str fails { Error } {
+    let found: Option<std.json.Cursor> = cur.opt_field(key) catch { _ => fail Error.InvalidJson }
+    match found {
+        .Some(f) => {
+            if (try f.as_null()).is_ok() {
+                ""
+            } else {
+                f.as_str() catch { _ => fail Error.InvalidJson }
+            }
+        }
+        .None => ""
+    }
+}
+
+/// Builds and signs a complete x402 v1 `PaymentPayload` offline (`caps: []`) strictly bound to
+/// a caller-trusted `TrustedAssetPolicy` (asset contract, chain ID, EIP-712 domain, spend cap, and max lifetime).
 pub fn create_signed_payment(
     priv_key: [u8; 32],
     req: PaymentRequirements,
-    max_amount_atomic: u64,
+    policy: TrustedAssetPolicy,
     now_unix: u64,
     nonce: [u8; 32],
 ) -> PaymentPayload fails { Error } {
     if req.scheme != SCHEME_EXACT {
         fail Error.UnsupportedScheme
     }
-    let amount: u64 = std.num.parse_u64(req.max_amount_required) catch { _ => fail Error.InvalidAmount }
-    if amount > max_amount_atomic {
+    if req.network != policy.network {
+        fail Error.NetworkMismatch
+    }
+    let asset_addr: Address = Address.from_hex(req.asset)?
+    if asset_addr != policy.domain.verifying_contract {
+        fail Error.AssetMismatch
+    }
+    if req.extra.name != policy.domain.name || req.extra.version != policy.domain.version {
+        fail Error.DomainMismatch
+    }
+    let amount: u64 = parse_canonical_u64(req.max_amount_required)?
+    if amount > policy.max_amount_atomic {
         fail Error.SpendLimitExceeded
     }
     let from_addr: Address = address_from_private_key(priv_key)?
     let to_addr: Address = Address.from_hex(req.pay_to)?
-    let asset_addr: Address = Address.from_hex(req.asset)?
-    let domain: Eip712Domain = Eip712Domain {
-        name: req.asset_name.clone(),
-        version: req.asset_version.clone(),
-        chain_id: req.chain_id,
-        verifying_contract: asset_addr,
+
+    // Clamp server-requested timeout strictly to `policy.max_validity_seconds`; fail on overflow!
+    let clamped_timeout: u64 = if req.max_timeout_seconds > policy.max_validity_seconds {
+        policy.max_validity_seconds
+    } else if req.max_timeout_seconds == 0 {
+        fail Error.AuthorizationExpired
+    } else {
+        req.max_timeout_seconds
     }
     let valid_after: u64 = if now_unix > 60 { now_unix - 60 } else { 0 }
-    let valid_before: u64 = now_unix.checked_add(req.max_timeout_seconds) ?? std.u64.MAX
+    let valid_before: u64 = now_unix.checked_add(clamped_timeout) catch { _ => fail Error.TimeoutOverflow }
+
     let auth: TransferWithAuthorization = TransferWithAuthorization {
         from: from_addr,
         to: to_addr,
@@ -193,13 +443,13 @@ pub fn create_signed_payment(
         valid_before,
         nonce,
     }
-    let sig: Signature = sign_authorization(priv_key, domain, auth)?
+    let sig: Signature = sign_authorization(priv_key, policy.domain, auth)?
     let nonce_hex: str = "0x"
     nonce_hex.push(std.enc.hex_32(nonce))
     PaymentPayload {
         x402_version: X402_VERSION,
         scheme: SCHEME_EXACT,
-        network: req.network.clone(),
+        network: policy.network.clone(),
         payload: ExactEvmPayload {
             signature: sig.to_hex(),
             authorization: ExactEvmAuthorization {
@@ -214,12 +464,14 @@ pub fn create_signed_payment(
     }
 }
 
-/// Cryptographically and semantically validates a `PaymentPayload` against `PaymentRequirements`
-/// completely offline (`caps: []`), returning the verified payer `Address`.
+/// Cryptographically and semantically validates an x402 v1 `PaymentPayload` against `req` and
+/// server-trusted `domain` completely offline (`caps: []`), enforcing `expiry_margin_seconds`.
 pub fn verify_payment_payload(
     payment: PaymentPayload,
     req: PaymentRequirements,
+    domain: Eip712Domain,
     now_unix: u64,
+    expiry_margin_seconds: u64,
 ) -> Address fails { Error } {
     if payment.x402_version != X402_VERSION {
         fail Error.UnsupportedVersion
@@ -230,28 +482,28 @@ pub fn verify_payment_payload(
     if payment.network != req.network {
         fail Error.NetworkMismatch
     }
-    let req_amount: u64 = std.num.parse_u64(req.max_amount_required) catch { _ => fail Error.InvalidAmount }
-    let pay_amount: u64 = std.num.parse_u64(payment.payload.authorization.value) catch { _ => fail Error.InvalidAmount }
+    let asset_addr: Address = Address.from_hex(req.asset)?
+    if asset_addr != domain.verifying_contract
+        || req.extra.name != domain.name
+        || req.extra.version != domain.version
+    {
+        fail Error.DomainMismatch
+    }
+    let req_amount: u64 = parse_canonical_u64(req.max_amount_required)?
+    let pay_amount: u64 = parse_canonical_u64(payment.payload.authorization.value)?
     if pay_amount < req_amount {
         fail Error.InsufficientAmount
     }
-    let valid_after: u64 = std.num.parse_u64(payment.payload.authorization.valid_after) catch { _ => fail Error.InvalidAmount }
-    let valid_before: u64 = std.num.parse_u64(payment.payload.authorization.valid_before) catch { _ => fail Error.InvalidAmount }
+    let valid_after: u64 = parse_canonical_u64(payment.payload.authorization.valid_after)?
+    let valid_before: u64 = parse_canonical_u64(payment.payload.authorization.valid_before)?
     let from_addr: Address = Address.from_hex(payment.payload.authorization.from)?
     let to_addr: Address = Address.from_hex(payment.payload.authorization.to)?
     let want_to: Address = Address.from_hex(req.pay_to)?
     if to_addr != want_to {
         fail Error.RecipientMismatch
     }
-    let asset_addr: Address = Address.from_hex(req.asset)?
     let nonce: [u8; 32] = parse_nonce_hex(payment.payload.authorization.nonce)?
     let sig: Signature = Signature.from_hex(payment.payload.signature)?
-    let domain: Eip712Domain = Eip712Domain {
-        name: req.asset_name.clone(),
-        version: req.asset_version.clone(),
-        chain_id: req.chain_id,
-        verifying_contract: asset_addr,
-    }
     let auth: TransferWithAuthorization = TransferWithAuthorization {
         from: from_addr,
         to: to_addr,
@@ -260,6 +512,6 @@ pub fn verify_payment_payload(
         valid_before,
         nonce,
     }
-    verify_authorization(domain, auth, sig, now_unix)?
+    verify_authorization_with_margin(domain, auth, sig, now_unix, expiry_margin_seconds)?
     from_addr
 }

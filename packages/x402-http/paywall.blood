@@ -1,36 +1,32 @@
 namespace x402_http
 
-/// Server-side paywall policy advertising accepted x402 payment requirements.
+/// Server-side paywall policy advertising accepted x402 v1 payment requirements bound to a trusted `Eip712Domain`.
 @derive(Eq, Show)
 pub struct PaywallPolicy {
     pub requirements: x402_core.PaymentRequirements
+    pub domain: x402_core.Eip712Domain
 }
 
-/// Builds a standards-compliant `402 Payment Required` HTTP response carrying both
-/// the JSON body and the Base64 `PAYMENT-REQUIRED` header.
+/// Builds a standards-compliant x402 v1 `402 Payment Required` HTTP response carrying canonical camelCase JSON.
 pub fn payment_required_response(policy: PaywallPolicy, reason: str) -> HttpResponse {
     let body_obj: x402_core.PaymentRequiredResponse = x402_core.PaymentRequiredResponse {
         x402_version: x402_core.X402_VERSION,
         error: reason.clone(),
         accepts: [policy.requirements.clone()],
     }
-    let body_json: str = std.json.encode(body_obj)
-    let hdr_val: str = x402_core.encode_required_header(body_obj)
     HttpResponse {
         status: 402u16,
-        headers: [
-            HttpHeader { name: "Content-Type", value: "application/json" },
-            HttpHeader { name: x402_core.HEADER_PAYMENT_REQUIRED, value: hdr_val },
-        ],
-        body: body_json,
+        headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+        body: x402_core.encode_payment_required_json(body_obj),
     }
 }
 
-/// Server-side x402 paywall middleware:
-/// 1. If `X-PAYMENT` header is absent -> returns `402 Payment Required`.
-/// 2. Decodes `X-PAYMENT` via `x402_core` (`caps: []`).
-/// 3. Verifies & settles via `Facilitator`.
-/// 4. Invokes `on_paid(payer_address)` and attaches `X-PAYMENT-RESPONSE` settlement header.
+/// Server-side x402 v1 paywall middleware:
+/// 1. Missing or malformed `X-PAYMENT` header -> `402 Payment Required`.
+/// 2. Verifies & settles via `Facilitator`:
+///    - Definitive payment rejection (`Core`, `FacilitatorRejected`, `ReplayDetected`) -> `402 Payment Required`.
+///    - Infrastructure/transport failure (`TransportFailed`) -> `502 Bad Gateway` (never disguised as a 402 retry!).
+/// 3. Invokes `on_paid(payer)` and ALWAYS attaches `X-PAYMENT-RESPONSE` settlement receipt header.
 pub fn serve_paywalled(
     req: HttpRequest,
     policy: PaywallPolicy,
@@ -47,19 +43,26 @@ pub fn serve_paywalled(
     let settlement: x402_core.SettlementResponse = Facilitator.settle(
         payment,
         policy.requirements,
+        policy.domain,
         now_unix,
     ) catch {
-        e => return payment_required_response(policy, "Payment verification or settlement failed: $e")
+        HttpError.TransportFailed(msg) => {
+            return HttpResponse {
+                status: 502u16,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+                body: "{\"error\":\"Facilitator unavailable: $msg\"}",
+            }
+        }
+        e => return payment_required_response(policy, "Payment rejected: $e")
     }
-    if !settlement.success {
+    if !settlement.success || settlement.network != policy.requirements.network {
         return payment_required_response(policy, "Payment settlement rejected")
     }
     let payer: x402_core.Address = x402_core.Address.from_hex(settlement.payer) catch {
         e => return payment_required_response(policy, "Invalid payer returned by facilitator: $e")
     }
     let resp: HttpResponse = on_paid(payer)
-    let receipt_json: str = std.json.encode(settlement)
-    let receipt_b64: str = std.enc.base64_str(receipt_json, std.enc.Base64.Standard)
+    let receipt_b64: str = x402_core.encode_settlement_header(settlement)
     let headers: Vec<HttpHeader> = resp.headers.clone()
     headers.push(HttpHeader { name: x402_core.HEADER_X_PAYMENT_RESPONSE, value: receipt_b64 })
     HttpResponse {

@@ -1,36 +1,5 @@
 namespace x402_http
 
-priv fn test_policy(price_atomic: str) -> PaywallPolicy {
-    PaywallPolicy {
-        requirements: x402_core.PaymentRequirements {
-            scheme: "exact",
-            network: "base",
-            max_amount_required: price_atomic.clone(),
-            resource: "https://api.blood-finance.dev/v1/alpha",
-            description: "Paid market feed",
-            pay_to: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            max_timeout_seconds: 120,
-            asset_name: "USD Coin",
-            asset_version: "2",
-            chain_id: 8453,
-        }
-    }
-}
-
-priv layer MockPaywalledApi(price_atomic: str): HttpTransport needs { Facilitator } {
-    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
-        let policy: PaywallPolicy = test_policy(price_atomic)
-        serve_paywalled(req, policy, 1_750_000_000) { payer =>
-            HttpResponse {
-                status: 200u16,
-                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
-                body: "{\"ok\":true,\"payer\":\"${payer.to_hex()}\"}",
-            }
-        }
-    }
-}
-
 priv fn hardhat_key_0() -> [u8; 32] fails { std.Malformed } {
     let raw: Vec<u8> = std.enc.hex_decode_vec("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
     let out: [u8; 32] = [0u8; 32]
@@ -38,33 +7,130 @@ priv fn hardhat_key_0() -> [u8; 32] fails { std.Malformed } {
     out
 }
 
-test "end-to-end 402 -> offline EIP-3009 sign -> verify & settle -> 200 OK" {
-    let key: [u8; 32] = hardhat_key_0()?
-    let nonce: [u8; 32] = [0x42u8; 32]
-    let cfg: AgentClientConfig = AgentClientConfig {
-        max_amount_atomic: 50_000, // $0.05 USDC max spend
-        allowed_network: "base",
-    }
-    let req: HttpRequest = HttpRequest {
-        method: "GET",
-        url: "https://api.blood-finance.dev/v1/alpha",
-        headers: [],
-        body: "",
-    }
-    provide { Facilitator.LocalVerifier, MockPaywalledApi("10000") } {
-        let resp: HttpResponse = fetch_with_x402(req, cfg, key, 1_750_000_000, nonce)?
-        assert resp.status == 200u16
-        assert resp.body.contains("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
-        assert resp.header_value(x402_core.HEADER_X_PAYMENT_RESPONSE).is_some()
+priv layer TestSigner(priv_key: [u8; 32]): OfflineSigner {
+    fn sign_payment(
+        req: x402_core.PaymentRequirements,
+        policy: x402_core.TrustedAssetPolicy,
+        now_unix: u64,
+        nonce: [u8; 32],
+    ) -> x402_core.PaymentPayload fails { HttpError } {
+        x402_core.create_signed_payment(priv_key, req, policy, now_unix, nonce) catch {
+            e => fail HttpError.Core(e)
+        }
     }
 }
 
-test "autonomous agent refuses rogue 402 server exceeding max_amount_atomic" {
+/// Strictly test-only facilitator layer with cryptographic verification (never exported in production!).
+priv layer TestOnlyFacilitator(fail_transport: bool): Facilitator {
+    fn verify(
+        payment: x402_core.PaymentPayload,
+        req: x402_core.PaymentRequirements,
+        domain: x402_core.Eip712Domain,
+        now_unix: u64,
+    ) -> x402_core.Address fails { HttpError } {
+        if fail_transport { fail HttpError.TransportFailed("timeout") }
+        x402_core.verify_payment_payload(payment, req, domain, now_unix, 5) catch {
+            e => fail HttpError.Core(e)
+        }
+    }
+
+    fn settle(
+        payment: x402_core.PaymentPayload,
+        req: x402_core.PaymentRequirements,
+        domain: x402_core.Eip712Domain,
+        now_unix: u64,
+    ) -> x402_core.SettlementResponse fails { HttpError } {
+        if fail_transport { fail HttpError.TransportFailed("facilitator unreachable") }
+        let payer: x402_core.Address = x402_core.verify_payment_payload(payment, req, domain, now_unix, 5) catch {
+            e => fail HttpError.Core(e)
+        }
+        // Canonical deterministic synthetic receipt keyed on (payer, nonce).
+        let key_mat: str = "${payer.to_hex()}:${payment.payload.authorization.nonce}"
+        let tx_digest: [u8; 32] = std.crypto.keccak256(key_mat)
+        let tx_hash: str = "0x"
+        tx_hash.push(std.enc.hex_32(tx_digest))
+        x402_core.SettlementResponse {
+            success: true,
+            transaction: tx_hash,
+            network: req.network.clone(),
+            payer: payer.to_hex(),
+            error_reason: "",
+        }
+    }
+}
+
+priv fn make_usdc_policy(price_atomic: str) -> PaywallPolicy fails { x402_core.Error } {
+    let domain: x402_core.Eip712Domain = x402_core.Eip712Domain.usdc_base_mainnet()?
+    PaywallPolicy {
+        requirements: x402_core.PaymentRequirements {
+            scheme: "exact",
+            network: "base",
+            max_amount_required: price_atomic.clone(),
+            resource: "https://api.blood-finance.dev/v1/alpha",
+            description: "Paid market feed",
+            mime_type: "application/json",
+            pay_to: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            max_timeout_seconds: 120,
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            extra: x402_core.RequirementExtra { name: "USD Coin", version: "2" },
+        },
+        domain,
+    }
+}
+
+priv layer MockPaywalledApi(price_atomic: str, app_status: u16): HttpTransport needs { Facilitator } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        let policy: PaywallPolicy = make_usdc_policy(price_atomic) catch { e => fail HttpError.Core(e) }
+        serve_paywalled(req, policy, 1_750_000_000) { payer =>
+            HttpResponse {
+                status: app_status,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+                body: "{\"ok\":true,\"payer\":\"${payer.to_hex()}\"}",
+            }
+        }
+    }
+}
+
+priv layer MockMultiOfferApi: HttpTransport needs { Facilitator } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        let cheap_policy: PaywallPolicy = make_usdc_policy("10000") catch { e => fail HttpError.Core(e) }
+        if req.header_value(x402_core.HEADER_X_PAYMENT).is_none() {
+            let expensive: x402_core.PaymentRequirements = x402_core.PaymentRequirements {
+                max_amount_required: "90000",
+                ..cheap_policy.requirements.clone()
+            }
+            let body_obj: x402_core.PaymentRequiredResponse = x402_core.PaymentRequiredResponse {
+                x402_version: 1,
+                error: "Payment required",
+                accepts: [expensive, cheap_policy.requirements.clone()],
+            }
+            return HttpResponse {
+                status: 402u16,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+                body: x402_core.encode_payment_required_json(body_obj),
+            }
+        }
+        serve_paywalled(req, cheap_policy, 1_750_000_000) { payer =>
+            HttpResponse {
+                status: 200u16,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+                body: "{\"payer\":\"${payer.to_hex()}\"}",
+            }
+        }
+    }
+}
+
+test "end-to-end x402 v1: 402 -> OfflineSigner -> verify & settle -> 200 OK with decoded receipt" {
     let key: [u8; 32] = hardhat_key_0()?
-    let nonce: [u8; 32] = [0x99u8; 32]
+    let nonce: [u8; 32] = [0x42u8; 32]
+    let domain: x402_core.Eip712Domain = x402_core.Eip712Domain.usdc_base_mainnet()?
     let cfg: AgentClientConfig = AgentClientConfig {
-        max_amount_atomic: 50_000, // $0.05 cap
-        allowed_network: "base",
+        asset_policy: x402_core.TrustedAssetPolicy {
+            network: "base",
+            domain,
+            max_amount_atomic: 50_000,
+            max_validity_seconds: 300,
+        },
     }
     let req: HttpRequest = HttpRequest {
         method: "GET",
@@ -72,9 +138,59 @@ test "autonomous agent refuses rogue 402 server exceeding max_amount_atomic" {
         headers: [],
         body: "",
     }
-    // Rogue server demands $10,000 USDC (10,000,000,000 atomic units).
-    provide { Facilitator.LocalVerifier, MockPaywalledApi("10000000000") } {
-        let res: Result<HttpResponse, HttpError> = try fetch_with_x402(req, cfg, key, 1_750_000_000, nonce)
+    provide { TestOnlyFacilitator(false), TestSigner(key), MockPaywalledApi("10000", 200u16) } {
+        let out: FetchOutcome = fetch_with_x402(req, cfg, 1_750_000_000, nonce)?
+        assert out.response.status == 200u16
+        assert out.signed_amount == "10000"
+        let receipt: x402_core.SettlementResponse = out.settlement ?? fail HttpError.NoAcceptableRequirement
+        assert receipt.success
+        assert receipt.payer == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+        assert receipt.transaction.starts_with("0x")
+    }
+}
+
+test "multi-offer selects affordable secondary offer, preserves receipt on app-402, and maps facilitator outage to 502" {
+    let key: [u8; 32] = hardhat_key_0()?
+    let nonce: [u8; 32] = [0x55u8; 32]
+    let domain: x402_core.Eip712Domain = x402_core.Eip712Domain.usdc_base_mainnet()?
+    let cfg: AgentClientConfig = AgentClientConfig {
+        asset_policy: x402_core.TrustedAssetPolicy {
+            network: "base",
+            domain,
+            max_amount_atomic: 50_000,
+            max_validity_seconds: 300,
+        },
+    }
+    let req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: "https://api.blood-finance.dev/v1/alpha",
+        headers: [],
+        body: "",
+    }
+
+    // 1. First offer is 90,000 (>50k cap), second is 10,000 (<=50k cap) -> selects 10,000 and succeeds!
+    provide { TestOnlyFacilitator(false), TestSigner(key), MockMultiOfferApi } {
+        let out: FetchOutcome = fetch_with_x402(req, cfg, 1_750_000_000, nonce)?
+        assert out.response.status == 200u16
+        assert out.signed_amount == "10000"
+    }
+
+    // 2. If settlement succeeded and app still returned 402, FetchOutcome preserves the settlement receipt!
+    provide { TestOnlyFacilitator(false), TestSigner(key), MockPaywalledApi("10000", 402u16) } {
+        let out: FetchOutcome = fetch_with_x402(req, cfg, 1_750_000_000, nonce)?
+        assert out.response.status == 402u16
+        assert out.settlement.is_some()
+    }
+
+    // 3. Facilitator transport failure maps to 502 Bad Gateway (not 402)!
+    provide { TestOnlyFacilitator(true), TestSigner(key), MockPaywalledApi("10000", 200u16) } {
+        let out: FetchOutcome = fetch_with_x402(req, cfg, 1_750_000_000, nonce)?
+        assert out.response.status == 502u16
+    }
+
+    // 4. Rogue server demanding $10,000 USDC -> SpendLimitExceeded!
+    provide { TestOnlyFacilitator(false), TestSigner(key), MockPaywalledApi("10000000000", 200u16) } {
+        let res: Result<FetchOutcome, HttpError> = try fetch_with_x402(req, cfg, 1_750_000_000, nonce)
         assert res == .Err(HttpError.Core(x402_core.Error.SpendLimitExceeded))
     }
 }
