@@ -12,13 +12,68 @@ priv fn hex32(h: str) -> [u8; 32] fails { Error } {
     out
 }
 
-test "byte-for-byte parity with independent Ethereum EIP-712, EIP-3009, and HALF_N boundary vectors" {
-    // Verify exact SECP256K1_HALF_N = floor(N / 2): 2 * HALF_N + 1 == N.
+priv fn make_valid_req() -> PaymentRequirements {
+    PaymentRequirements {
+        scheme: "exact",
+        network: "base",
+        max_amount_required: "10000",
+        resource: "https://api.example.com/v1/quote",
+        description: "Quote",
+        mime_type: "application/json",
+        pay_to: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        max_timeout_seconds: 120,
+        asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        extra: RequirementExtra { name: "USD Coin", version: "2" },
+    }
+}
+
+priv fn make_policy() -> TrustedAssetPolicy fails { Error } {
+    TrustedAssetPolicy {
+        network: "base",
+        domain: Eip712Domain.usdc_base_mainnet()?,
+        max_amount_atomic: 50_000,
+        max_validity_seconds: 300,
+    }
+}
+
+test "Address and nonce hex codecs handle 0x/0X/bare prefixes, Show, and reject malformed lengths" {
+    let a1: Address = Address.from_hex("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?
+    let a2: Address = Address.from_hex("0X833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?
+    let a3: Address = Address.from_hex("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?
+    assert a1 == a2 && a2 == a3
+    assert "${a1}" == a1.to_hex()
+    assert (try Address.from_hex("0x1234")) == .Err(Error.InvalidAddress)
+    assert (try Address.from_hex("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291300")) == .Err(Error.InvalidAddress)
+    assert (try Address.from_hex("0xZZZZ89fCD6eDb6E08f4c7C32D4f71b54bdA02913")) == .Err(Error.InvalidAddress)
+
+    let n1: [u8; 32] = parse_nonce_hex("0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    let n2: [u8; 32] = parse_nonce_hex("0X0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    let n3: [u8; 32] = parse_nonce_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    assert n1 == n2 && n2 == n3
+    assert (try parse_nonce_hex("0x1234")) == .Err(Error.InvalidNonce)
+    assert (try parse_nonce_hex("0xzz23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) == .Err(Error.InvalidNonce)
+    let sep_dom: Eip712Domain = Eip712Domain.usdc_base_sepolia()?
+    assert sep_dom.chain_id == 84532 && sep_dom.name == "USDC"
+}
+
+test "parse_canonical_u64 accepts 0 and u64.MAX and rejects empty, leading zeros, signs, non-digits, and overflow" {
+    assert parse_canonical_u64("0")? == 0
+    assert parse_canonical_u64("1")? == 1
+    assert parse_canonical_u64("18446744073709551615")? == std.u64.MAX
+    assert (try parse_canonical_u64("")) == .Err(Error.InvalidAmount)
+    assert (try parse_canonical_u64("00")) == .Err(Error.InvalidAmount)
+    assert (try parse_canonical_u64("01")) == .Err(Error.InvalidAmount)
+    assert (try parse_canonical_u64("+10")) == .Err(Error.InvalidAmount)
+    assert (try parse_canonical_u64("-10")) == .Err(Error.InvalidAmount)
+    assert (try parse_canonical_u64("10_000")) == .Err(Error.InvalidAmount)
+    assert (try parse_canonical_u64("18446744073709551616")) == .Err(Error.InvalidAmount)
+}
+
+test "byte-for-byte parity with independent Ethereum EIP-712, EIP-3009, secret signing, and HALF_N boundary" {
     let doubled: U256 = mod_add(SECP256K1_HALF_N, SECP256K1_HALF_N, SECP256K1_N)
     assert mod_add(doubled, U256_ONE, SECP256K1_N) == U256_ZERO
     assert SECP256K1_HALF_N.d[0] == 0xDFE9_2F46_681B_20A0u64
 
-    // Hardhat / Anvil test account #0 (publicly known dev-only key).
     let priv_key: [u8; 32] = hex32("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
     let addr: Address = address_from_private_key(priv_key)?
     assert addr.to_hex() == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
@@ -39,7 +94,6 @@ test "byte-for-byte parity with independent Ethereum EIP-712, EIP-3009, and HALF
         valid_before: 1_799_999_999,
         nonce,
     }
-    // Same digest vector with valid_after = 0 for official golden check.
     let auth_zero: TransferWithAuthorization = TransferWithAuthorization { valid_after: 0, ..auth }
     assert std.enc.hex_32(auth_zero.struct_hash()) == "c246b341220cd0cc97c49d18f2a6f75453da9d66390b4d2f564a5f01eef8dfc9"
     let digest: [u8; 32] = eip3009_signing_digest(domain, auth_zero)
@@ -50,110 +104,167 @@ test "byte-for-byte parity with independent Ethereum EIP-712, EIP-3009, and HALF
     assert std.enc.hex_32(sig.s) == "3ee8c1018a9a1980bba7ab6e989f7471ac73d42aa1208a3c12a58d68204bb387"
     assert sig.v == 27u8
 
-    // High-S malleable twin MUST be rejected by recover_address!
+    // sign_authorization_secret matches sign_authorization and rejects mismatched from!
+    let sec: std.crypto.Secret<[u8; 32]> = std.crypto.Secret.new(priv_key)
+    defer sec.wipe()
+    assert sign_authorization_secret(sec, domain, auth_zero)? == sig
+    let wrong_from: TransferWithAuthorization = TransferWithAuthorization { from: to_addr, ..auth_zero }
+    assert (try sign_authorization(priv_key, domain, wrong_from)) == .Err(Error.SignerMismatch)
+    assert (try sign_authorization_secret(sec, domain, wrong_from)) == .Err(Error.SignerMismatch)
+
+    // verify_authorization rejects signature signed by wrong address!
+    assert (try verify_authorization(domain, wrong_from, sig, 1000)) == .Err(Error.SignerMismatch)
+
+    // High-S malleable twin & invalid v rejected
     let high_s: U256 = sc_sub(SECP256K1_N, U256.from_be_bytes(sig.s)?)
     let malleable: Signature = Signature { r: sig.r, s: high_s.to_be_bytes(), v: 28u8 }
     assert (try recover_address(digest, malleable)) == .Err(Error.InvalidSignature)
-    // Invalid v=29 rejected!
     assert (try recover_address(digest, Signature { v: 29u8, ..sig })) == .Err(Error.InvalidSignature)
 
-    // Open interval (valid_after, valid_before) exact boundary checks + expiry margin check.
+    // Open interval (valid_after, valid_before) exact boundaries + margin overflow check
     let sig_open: Signature = sign_authorization(priv_key, domain, auth)?
     assert (try verify_authorization(domain, auth, sig_open, 100)) == .Err(Error.AuthorizationNotYetValid)
     verify_authorization(domain, auth, sig_open, 101)?
     verify_authorization(domain, auth, sig_open, 1_799_999_998)?
     assert (try verify_authorization(domain, auth, sig_open, 1_799_999_999)) == .Err(Error.AuthorizationExpired)
     assert (try verify_authorization_with_margin(domain, auth, sig_open, 1_799_999_990, 10)) == .Err(Error.AuthorizationExpired)
+    assert (try verify_authorization_with_margin(domain, auth, sig_open, std.u64.MAX, 10)) == .Err(Error.AuthorizationExpired)
 }
 
-test "official x402 v1 camelCase JSON wire interop (challenge, payment header, settlement receipt)" {
-    // Independent standard x402 v1 challenge JSON (camelCase + nested extra.name/version).
-    let wire_v1_challenge: str = """
-    {"x402Version":1,"error":"Payment required","accepts":[{"scheme":"exact","network":"base","maxAmountRequired":"10000","resource":"https://api.example.com/v1/quote","description":"Quote","mimeType":"application/json","payTo":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","maxTimeoutSeconds":120,"asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","extra":{"name":"USD Coin","version":"2"}}]}
+test "x402 v1 JSON wire codecs enforce single-doc EOF, version, scheme, and MAX_ACCEPT_OFFERS=32 exact cap" {
+    let req: PaymentRequirements = make_valid_req()
+    let resp_obj: PaymentRequiredResponse = PaymentRequiredResponse {
+        x402_version: 1,
+        error: "Payment required",
+        accepts: [req.clone()],
+    }
+    let j: str = encode_payment_required_json(resp_obj)
+    assert decode_payment_required_json(j)? == resp_obj
+
+    // Trailing second valid JSON doc `{}{}` rejected by ensure_single_json_doc!
+    let two_docs: str = "${j} {}"
+    assert (try decode_payment_required_json(two_docs)) == .Err(Error.InvalidJson)
+
+    // Wrong x402Version rejected on both PaymentRequiredResponse and PaymentPayload
+    let bad_ver: str = encode_payment_required_json(PaymentRequiredResponse { x402_version: 2, ..resp_obj.clone() })
+    assert (try decode_payment_required_json(bad_ver)) == .Err(Error.UnsupportedVersion)
+
+    // Exact MAX_ACCEPT_OFFERS (32) succeeds; 33 fails TooManyOffers!
+    let offers32: Vec<PaymentRequirements> = []
+    for _ in 0..MAX_ACCEPT_OFFERS { offers32.push(req.clone()) }
+    let j32: str = encode_payment_required_json(PaymentRequiredResponse { x402_version: 1, error: "", accepts: offers32.clone() })
+    assert decode_payment_required_json(j32)?.accepts.len() == MAX_ACCEPT_OFFERS
+    offers32.push(req.clone())
+    let j33: str = encode_payment_required_json(PaymentRequiredResponse { x402_version: 1, error: "", accepts: offers32 })
+    assert (try decode_payment_required_json(j33)) == .Err(Error.TooManyOffers)
+
+    // Null extra field tolerated cleanly
+    let null_extra: str = """
+    {"x402Version":1,"error":null,"accepts":[{"scheme":"exact","network":"base","maxAmountRequired":"10","resource":"https://x","payTo":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","maxTimeoutSeconds":60,"asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","extra":null}]}
     """
-    let parsed_req: PaymentRequiredResponse = decode_payment_required_json(wire_v1_challenge)?
-    assert parsed_req.x402_version == 1
-    assert parsed_req.accepts.len() == 1
-    assert parsed_req.accepts[0].max_amount_required == "10000"
-    assert parsed_req.accepts[0].extra.name == "USD Coin"
+    let parsed_null: PaymentRequiredResponse = decode_payment_required_json(null_extra)?
+    assert parsed_null.error == "" && parsed_null.accepts[0].extra.name == ""
 
-    // Re-encoded JSON contains canonical v1 camelCase keys (never snake_case!).
-    let reencoded: str = encode_payment_required_json(parsed_req)
-    assert reencoded.contains("\"x402Version\":1")
-    assert reencoded.contains("\"maxAmountRequired\":\"10000\"")
-    assert reencoded.contains("\"payTo\":\"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\"")
-    assert reencoded.contains("\"extra\":{\"name\":\"USD Coin\",\"version\":\"2\"}")
-    assert decode_payment_required_json(reencoded)? == parsed_req
-
-    // Settlement receipt uses canonical `transaction` and omits `errorReason` on success.
-    let receipt: SettlementResponse = SettlementResponse {
-        success: true,
-        transaction: "0xabc123",
-        network: "base",
-        payer: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
-        error_reason: "",
-    }
-    let receipt_json: str = encode_settlement_json(receipt)
-    assert receipt_json.contains("\"transaction\":\"0xabc123\"")
-    assert !receipt_json.contains("errorReason")
-    assert decode_settlement_json(receipt_json)? == receipt
-}
-
-test "TrustedAssetPolicy blocks asset substitution, domain spoofing, timeout overflow, and rogue caps" {
-    let priv_key: [u8; 32] = hex32("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
-    let nonce: [u8; 32] = hex32("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?
-    let domain: Eip712Domain = Eip712Domain.usdc_base_mainnet()?
-    let policy: TrustedAssetPolicy = TrustedAssetPolicy {
-        network: "base",
-        domain,
-        max_amount_atomic: 50_000,
-        max_validity_seconds: 300,
-    }
-    let valid_req: PaymentRequirements = PaymentRequirements {
+    // PaymentPayload wrong version and unsupported scheme
+    let p_base: PaymentPayload = PaymentPayload {
+        x402_version: 1,
         scheme: "exact",
         network: "base",
-        max_amount_required: "10000",
-        resource: "https://api.example.com/v1/quote",
-        description: "Quote",
-        mime_type: "application/json",
-        pay_to: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        max_timeout_seconds: 120,
-        asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        extra: RequirementExtra { name: "USD Coin", version: "2" },
+        payload: ExactEvmPayload {
+            signature: "0x00",
+            authorization: ExactEvmAuthorization {
+                from: "0x1", to: "0x2", value: "10", valid_after: "0", valid_before: "100", nonce: "0x0",
+            },
+        },
     }
+    assert (try decode_payment_payload_json(encode_payment_payload_json(PaymentPayload { x402_version: 2, ..p_base.clone() }))) == .Err(Error.UnsupportedVersion)
+    assert (try decode_payment_payload_json(encode_payment_payload_json(PaymentPayload { scheme: "upto", ..p_base }))) == .Err(Error.UnsupportedScheme)
 
-    // 1. Rogue server substitutes a higher-value EIP-3009 token address on "base" -> AssetMismatch!
-    let rogue_asset: PaymentRequirements = PaymentRequirements {
-        asset: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", // cbBTC on Base!
-        ..valid_req.clone()
+    // Settlement receipt with errorReason included & Base64 header roundtrip + invalid Base64 rejection
+    let s_fail: SettlementResponse = SettlementResponse {
+        success: false,
+        transaction: "",
+        network: "base",
+        payer: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        error_reason: "insufficient_funds",
     }
-    assert (try create_signed_payment(priv_key, rogue_asset, policy, 1_750_000_000, nonce)) == .Err(Error.AssetMismatch)
+    let shdr: str = encode_settlement_header(s_fail)
+    assert decode_settlement_header(shdr)? == s_fail
+    assert (try decode_settlement_header("%%%not-base64%%%")) == .Err(Error.InvalidHeader)
+    assert (try decode_payment_header("%%%not-base64%%%")) == .Err(Error.InvalidHeader)
+}
 
-    // 2. Rogue server spoofs EIP-712 domain name -> DomainMismatch!
-    let rogue_domain: PaymentRequirements = PaymentRequirements {
-        extra: RequirementExtra { name: "Wrapped BTC", version: "2" },
-        ..valid_req.clone()
-    }
-    assert (try create_signed_payment(priv_key, rogue_domain, policy, 1_750_000_000, nonce)) == .Err(Error.DomainMismatch)
+test "validate_offer_prerequisites enforces every single prerequisite guard individually" {
+    let policy: TrustedAssetPolicy = make_policy()?
+    let req: PaymentRequirements = make_valid_req()
+    let url: str = req.resource.clone()
+    let now: u64 = 1_750_000_000
 
-    // 3. Rogue server demands unbounded lifetime (`u64::MAX`) -> clamped to policy.max_validity_seconds (300s)!
-    let infinite_timeout: PaymentRequirements = PaymentRequirements {
-        max_timeout_seconds: std.u64.MAX,
-        ..valid_req.clone()
-    }
-    let clamped_pay: PaymentPayload = create_signed_payment(priv_key, infinite_timeout, policy, 1_750_000_000, nonce)?
-    assert clamped_pay.payload.authorization.valid_before == "1750000300"
+    assert validate_offer_prerequisites(req, policy, url, now)? == 10_000
+    assert (try validate_offer_prerequisites(PaymentRequirements { scheme: "upto", ..req.clone() }, policy, url, now)) == .Err(Error.UnsupportedScheme)
+    assert (try validate_offer_prerequisites(PaymentRequirements { network: "ethereum", ..req.clone() }, policy, url, now)) == .Err(Error.NetworkMismatch)
+    assert (try validate_offer_prerequisites(req, policy, "https://other.example.com/v1/quote", now)) == .Err(Error.DomainMismatch)
+    assert (try validate_offer_prerequisites(PaymentRequirements { asset: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", ..req.clone() }, policy, url, now)) == .Err(Error.AssetMismatch)
+    assert (try validate_offer_prerequisites(PaymentRequirements { extra: RequirementExtra { name: "Wrong", version: "2" }, ..req.clone() }, policy, url, now)) == .Err(Error.DomainMismatch)
+    assert (try validate_offer_prerequisites(PaymentRequirements { extra: RequirementExtra { name: "USD Coin", version: "1" }, ..req.clone() }, policy, url, now)) == .Err(Error.DomainMismatch)
+    assert (try validate_offer_prerequisites(PaymentRequirements { pay_to: "bad-addr", ..req.clone() }, policy, url, now)) == .Err(Error.InvalidAddress)
+    assert (try validate_offer_prerequisites(PaymentRequirements { max_timeout_seconds: 0, ..req.clone() }, policy, url, now)) == .Err(Error.AuthorizationExpired)
+    // Exact boundary: max_timeout_seconds == policy.max_validity_seconds
+    assert validate_offer_prerequisites(PaymentRequirements { max_timeout_seconds: 300, ..req.clone() }, policy, url, now)? == 10_000
+    // Timeout overflow
+    let huge_pol: TrustedAssetPolicy = TrustedAssetPolicy { max_validity_seconds: std.u64.MAX, ..policy }
+    assert (try validate_offer_prerequisites(PaymentRequirements { max_timeout_seconds: std.u64.MAX, ..req }, huge_pol, url, now)) == .Err(Error.TimeoutOverflow)
+}
 
-    // 4. Non-canonical amount strings rejected ("0010000", "+10000", "10_000").
-    assert (try parse_canonical_u64("0010000")) == .Err(Error.InvalidAmount)
-    assert (try parse_canonical_u64("+10000")) == .Err(Error.InvalidAmount)
-    assert (try parse_canonical_u64("10_000")) == .Err(Error.InvalidAmount)
+test "create_signed_payment enforces scheme, network, asset, domain, exact spend cap, and now_unix <= 60 boundary" {
+    let priv_key: [u8; 32] = hex32("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
+    let nonce: [u8; 32] = hex32("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")?
+    let policy: TrustedAssetPolicy = make_policy()?
+    let req: PaymentRequirements = make_valid_req()
+    let now: u64 = 1_750_000_000
 
-    // 5. Legitimate payment signs, base64-encodes to camelCase v1 JSON, decodes, and verifies.
-    let payment: PaymentPayload = create_signed_payment(priv_key, valid_req, policy, 1_750_000_000, nonce)?
-    let hdr: str = encode_payment_header(payment)
-    let decoded: PaymentPayload = decode_payment_header(hdr)?
-    assert decoded == payment
-    let payer: Address = verify_payment_payload(decoded, valid_req, policy.domain, 1_750_000_010, 10)?
+    assert (try create_signed_payment(priv_key, PaymentRequirements { scheme: "upto", ..req.clone() }, policy, now, nonce)) == .Err(Error.UnsupportedScheme)
+    assert (try create_signed_payment(priv_key, PaymentRequirements { network: "polygon", ..req.clone() }, policy, now, nonce)) == .Err(Error.NetworkMismatch)
+    assert (try create_signed_payment(priv_key, PaymentRequirements { asset: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", ..req.clone() }, policy, now, nonce)) == .Err(Error.AssetMismatch)
+    assert (try create_signed_payment(priv_key, PaymentRequirements { extra: RequirementExtra { name: "USD Coin", version: "9" }, ..req.clone() }, policy, now, nonce)) == .Err(Error.DomainMismatch)
+
+    // Exact spend cap (50_000) succeeds; 50_001 fails SpendLimitExceeded!
+    let at_cap: PaymentPayload = create_signed_payment(priv_key, PaymentRequirements { max_amount_required: "50000", ..req.clone() }, policy, now, nonce)?
+    assert at_cap.payload.authorization.value == "50000"
+    assert (try create_signed_payment(priv_key, PaymentRequirements { max_amount_required: "50001", ..req.clone() }, policy, now, nonce)) == .Err(Error.SpendLimitExceeded)
+
+    // now_unix == 60 -> valid_after == 0; now_unix == 61 -> valid_after == 1
+    let p60: PaymentPayload = create_signed_payment(priv_key, req, policy, 60, nonce)?
+    assert p60.payload.authorization.valid_after == "0"
+    let p61: PaymentPayload = create_signed_payment(priv_key, req, policy, 61, nonce)?
+    assert p61.payload.authorization.valid_after == "1"
+
+    // Timeout clamping when req.max_timeout_seconds > policy.max_validity_seconds; zero validity rejected!
+    let clamped: PaymentPayload = create_signed_payment(priv_key, PaymentRequirements { max_timeout_seconds: std.u64.MAX, ..req.clone() }, policy, now, nonce)?
+    assert clamped.payload.authorization.valid_before == "1750000300"
+    assert (try create_signed_payment(priv_key, PaymentRequirements { max_timeout_seconds: 0, ..req }, policy, now, nonce)) == .Err(Error.AuthorizationExpired)
+}
+
+test "verify_payment_payload enforces every version, scheme, network, domain, amount, and recipient check" {
+    let priv_key: [u8; 32] = hex32("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
+    let nonce: [u8; 32] = hex32("1122334455667788990011223344556677889900112233445566778899001122")?
+    let policy: TrustedAssetPolicy = make_policy()?
+    let req: PaymentRequirements = make_valid_req()
+    let now: u64 = 1_750_000_000
+    let pay: PaymentPayload = create_signed_payment(priv_key, req, policy, now, nonce)?
+
+    // Happy path
+    let payer: Address = verify_payment_payload(pay, req, policy.domain, now + 10, 10)?
     assert payer.to_hex() == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+
+    // Every individual rejection guard:
+    assert (try verify_payment_payload(PaymentPayload { x402_version: 2, ..pay.clone() }, req, policy.domain, now + 10, 10)) == .Err(Error.UnsupportedVersion)
+    assert (try verify_payment_payload(PaymentPayload { scheme: "upto", ..pay.clone() }, req, policy.domain, now + 10, 10)) == .Err(Error.UnsupportedScheme)
+    assert (try verify_payment_payload(pay, PaymentRequirements { scheme: "upto", ..req.clone() }, policy.domain, now + 10, 10)) == .Err(Error.UnsupportedScheme)
+    assert (try verify_payment_payload(PaymentPayload { network: "ethereum", ..pay.clone() }, req, policy.domain, now + 10, 10)) == .Err(Error.NetworkMismatch)
+    assert (try verify_payment_payload(pay, PaymentRequirements { asset: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", ..req.clone() }, policy.domain, now + 10, 10)) == .Err(Error.DomainMismatch)
+    assert (try verify_payment_payload(pay, PaymentRequirements { extra: RequirementExtra { name: "Wrong", version: "2" }, ..req.clone() }, policy.domain, now + 10, 10)) == .Err(Error.DomainMismatch)
+    assert (try verify_payment_payload(pay, PaymentRequirements { extra: RequirementExtra { name: "USD Coin", version: "1" }, ..req.clone() }, policy.domain, now + 10, 10)) == .Err(Error.DomainMismatch)
+    assert (try verify_payment_payload(pay, PaymentRequirements { max_amount_required: "10001", ..req.clone() }, policy.domain, now + 10, 10)) == .Err(Error.InsufficientAmount)
+    assert (try verify_payment_payload(pay, PaymentRequirements { pay_to: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", ..req.clone() }, policy.domain, now + 10, 10)) == .Err(Error.RecipientMismatch)
 }

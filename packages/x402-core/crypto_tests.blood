@@ -1,0 +1,248 @@
+namespace x402_core
+
+priv fn hex32_c(h: str) -> [u8; 32] fails { Error } {
+    let v: Vec<u8> = std.enc.hex_decode_vec(h) catch { _ => fail Error.InvalidLength }
+    if v.len() != 32 {
+        fail Error.InvalidLength
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = v[i]
+    }
+    out
+}
+
+test "U256 bit bounds, big-endian bytes length validation, and ordering" {
+    assert U256_ZERO.is_zero()
+    assert !U256_ONE.is_zero()
+    assert U256_ONE.is_odd()
+    assert !U256_ZERO.is_odd()
+    assert U256_ONE.bit(0)
+    assert !U256_ONE.bit(1)
+    assert !U256_ONE.bit(255)
+    // Out-of-range bit indices >= 256 return false safely without trapping!
+    assert !SECP256K1_P.bit(256)
+    assert !SECP256K1_P.bit(257)
+    assert !SECP256K1_P.bit(1024)
+
+    assert (try U256.from_be_bytes(b"short")) == .Err(Error.InvalidLength)
+    let too_short: [u8; 31] = [0u8; 31]
+    let too_long: [u8; 33] = [0u8; 33]
+    assert (try U256.from_be_bytes(too_short)) == .Err(Error.InvalidLength)
+    assert (try U256.from_be_bytes(too_long)) == .Err(Error.InvalidLength)
+
+    let rt: U256 = U256.from_be_bytes(SECP256K1_GX.to_be_bytes())?
+    assert rt == SECP256K1_GX
+    assert U256.lt(U256_ZERO, U256_ONE)
+    assert U256.gt(SECP256K1_P, SECP256K1_N)
+    assert U256.gte(SECP256K1_N, SECP256K1_N)
+}
+
+test "secp256k1 field and scalar arithmetic identities and square-root non-residue" {
+    let a: U256 = SECP256K1_GX
+    let b: U256 = SECP256K1_GY
+    // Field: (a + b) - b == a, a * a^-1 == 1, fe_neg(0) == 0, a + (-a) == 0
+    assert fe_sub(fe_add(a, b), b) == a
+    assert fe_mul(a, fe_inv(a)) == U256_ONE
+    assert fe_neg(U256_ZERO) == U256_ZERO
+    assert fe_add(a, fe_neg(a)) == U256_ZERO
+    // G lies on y^2 = x^3 + 7 mod p
+    let rhs: U256 = fe_add(fe_mul(fe_sqr(a), a), U256.from_u64(7))
+    assert fe_sqr(b) == rhs
+    assert fe_sqrt(rhs).is_some()
+    // 3 is a quadratic non-residue mod p (Legendre(3, p) = -1)
+    assert fe_sqrt(U256.from_u64(3)).is_none()
+
+    // Scalar: a * a^-1 == 1 mod n, sc_reduce(n) == 0, sc_add/sc_sub roundtrip
+    let s1: U256 = sc_reduce(a)
+    let s2: U256 = sc_reduce(b)
+    assert sc_reduce(SECP256K1_N) == U256_ZERO
+    assert sc_mul(s1, sc_inv(s1)) == U256_ONE
+    assert sc_sub(sc_add(s1, s2), s2) == s1
+}
+
+test "secp256k1 generator_mul boundary cases (0, 1, 2, N-1, N) and infinity handling" {
+    assert generator_mul(U256_ZERO).infinity
+    let g1: AffinePoint = generator_mul(U256_ONE)
+    assert !g1.infinity && g1.x == SECP256K1_GX && g1.y == SECP256K1_GY
+    // N * G == Point at Infinity!
+    assert generator_mul(SECP256K1_N).infinity
+    // (N - 1) * G == (Gx, -Gy)
+    let n_minus_1: U256 = sc_sub(SECP256K1_N, U256_ONE)
+    let neg_g: AffinePoint = generator_mul(n_minus_1)
+    assert !neg_g.infinity && neg_g.x == SECP256K1_GX && neg_g.y == fe_neg(SECP256K1_GY)
+    // address_from_pubkey rejects infinity
+    assert (try address_from_pubkey(AffinePoint { x: U256_ZERO, y: U256_ZERO, infinity: true })) == .Err(Error.InvalidSignature)
+}
+
+test "private key and signature validation rejects zero, >= N, bad lengths, bad v, and high-S" {
+    let zero_key: [u8; 32] = [0u8; 32]
+    let n_key: [u8; 32] = SECP256K1_N.to_be_bytes()
+    let digest: [u8; 32] = [0x11u8; 32]
+
+    // address_from_private_key & sign_digest reject 0 and >= N
+    assert (try address_from_private_key(zero_key)) == .Err(Error.InvalidPrivateKey)
+    assert (try address_from_private_key(n_key)) == .Err(Error.InvalidPrivateKey)
+    assert (try sign_digest(zero_key, digest)) == .Err(Error.InvalidPrivateKey)
+    assert (try sign_digest(n_key, digest)) == .Err(Error.InvalidPrivateKey)
+
+    // Secret wrapper APIs work for valid key and reject invalid keys (Secret is linear -> defer wipe!)
+    let good_key: [u8; 32] = hex32_c("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?
+    let sec_ok: std.crypto.Secret<[u8; 32]> = std.crypto.Secret.new(good_key)
+    defer sec_ok.wipe()
+    let addr_sec: Address = address_from_secret(sec_ok)?
+    assert addr_sec.to_hex() == "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+    let sig_sec: Signature = sign_digest_secret(sec_ok, digest)?
+    assert recover_address(digest, sig_sec)? == addr_sec
+
+    let sec_zero: std.crypto.Secret<[u8; 32]> = std.crypto.Secret.new(zero_key)
+    defer sec_zero.wipe()
+    assert (try address_from_secret(sec_zero)) == .Err(Error.InvalidPrivateKey)
+    assert (try sign_digest_secret(sec_zero, digest)) == .Err(Error.InvalidPrivateKey)
+
+    // Signature.from_hex: bad lengths, non-hex, invalid v (0, 26, 29), valid 0X uppercase prefix, valid v=27 and v=28
+    assert (try Signature.from_hex("0x1234")) == .Err(Error.InvalidSignature)
+    assert (try Signature.from_hex("zzzz")) == .Err(Error.InvalidSignature)
+    let sig27_hex: str = Signature { r: sig_sec.r, s: sig_sec.s, v: 27u8 }.to_hex()
+    let sig28_hex: str = Signature { r: sig_sec.r, s: sig_sec.s, v: 28u8 }.to_hex()
+    let sig26_hex: str = Signature { r: sig_sec.r, s: sig_sec.s, v: 26u8 }.to_hex()
+    let sig29_hex: str = Signature { r: sig_sec.r, s: sig_sec.s, v: 29u8 }.to_hex()
+    assert Signature.from_hex(sig27_hex)?.v == 27u8
+    assert Signature.from_hex(sig28_hex)?.v == 28u8
+    assert (try Signature.from_hex(sig26_hex)) == .Err(Error.InvalidSignature)
+    assert (try Signature.from_hex(sig29_hex)) == .Err(Error.InvalidSignature)
+
+    // recover_address rejects r == 0, r >= N (even when r^3+7 is a quadratic residue mod p!), s == 0, s > HALF_N, v != 27/28
+    assert (try recover_address(digest, Signature { r: zero_key, s: sig_sec.s, v: 27u8 })) == .Err(Error.InvalidSignature)
+    assert (try recover_address(digest, Signature { r: n_key, s: sig_sec.s, v: 27u8 })) == .Err(Error.InvalidSignature)
+    let r_n_plus_2: [u8; 32] = hex32_c("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364143")?
+    assert (try recover_address(digest, Signature { r: r_n_plus_2, s: sig_sec.s, v: 27u8 })) == .Err(Error.InvalidSignature)
+    assert (try recover_address(digest, Signature { r: sig_sec.r, s: zero_key, v: 27u8 })) == .Err(Error.InvalidSignature)
+    assert (try recover_address(digest, Signature { r: sig_sec.r, s: sig_sec.s, v: 26u8 })) == .Err(Error.InvalidSignature)
+    // x = 5: 5^3 + 7 = 132 -> check non-residue x = 5 (or x = 0x...05): 5^3+7 = 132; x=0x...0005
+    // Find a deterministic non-residue rx (rx = 5 has 5^3+7=132, check 5^3+7: x=5 -> Legendre(132, p)=-1 or x=0x...0005)
+    let x_nr: [u8; 32] = U256.from_u64(5).to_be_bytes()
+    if fe_sqrt(fe_add(fe_mul(fe_sqr(U256.from_u64(5)), U256.from_u64(5)), U256.from_u64(7))).is_none() {
+        assert (try recover_address(digest, Signature { r: x_nr, s: sig_sec.s, v: 27u8 })) == .Err(Error.InvalidSignature)
+    }
+}
+
+test "16 independent Python secp256k1 RFC 6979 differential vectors match byte-for-byte and recover cleanly" {
+    let keys: [str; 16] = [
+        "e8235a10afb8ae7e3c9d75f663ae06f93eab07f6ca69fb9182097a2f44d00e59",
+        "da15a04a5a088a6fe02b7d91cd91941512787a48614c49910dbca009fdc7db11",
+        "c983611b507dd232679847715ca2660bc97c6162bf6ac837e9585e1d60d2c1be",
+        "aa5b82896be2aacd3676f416663c4eb7156cae7993c800d5c6d373a3e2da9b25",
+        "bb7086636cdfba4f4873206e8c859aee894265aa188f85fafff7def5c7707960",
+        "d1d6dc830419d684f9a1d960646e65929a55a7053713df4663fc03e93354b7d1",
+        "5289fd73a27311401530997d521b63db8f67e0bc02e694a6548a76aeeabc222d",
+        "093529f5c418de8e38dc184f03da860d0ceb43f4ecff9b724d9db9268806c87a",
+        "dbecfdf0426ea452614b3081bae9ebf0167dbc537b68ef397517bf25cba4372b",
+        "e4c3cedc278028ffe458dbaa81b4e822854bf3120c94e8386abba51da4dfdeb1",
+        "091f000892e765d9e7b867b86b308d9bf0fea4010cd2739bd3daa8a7a72b2e2c",
+        "207d983e22a397064b6bb34199e8fd5cabe5bd31db4429231c1f9242150bb7f2",
+        "af4f56e1f889a0b1bd77c3dc9249e2041a36f592b748414882bc3c89eca1f33d",
+        "9ad79342e7ef9ff6eb7e488434a38114504409b66f5655d1a67fb617c1a86aa9",
+        "bbaed86d952c21a64efd4d969f02207391c07da151cf0cee56d6cd633b027d12",
+        "505c0f28aba0d470ac325e2c2893bbe50fed2750be23f59ca226819364e9e513",
+    ]
+    let digests: [str; 16] = [
+        "b766d7ac1ee99d791c8ef6d9540ad071f1dd956d4ded50d64ffbd11dd6214bf1",
+        "ea1eb1f9ca932e438ddbdc333922ea4a3423c88196c693e9a6a5753c0bd22bb7",
+        "21631bad2985555f7ff313c9999afefc802867eca1c94ba04b8434a69e0876cc",
+        "cef24fa5cb042f1e7b9e41d57fa9cc48ed33cfaa1bd34d76833d1e40360bdeb5",
+        "5377daa635ae6a16607e8529262a0a9812bd14102046ef2f8abd2f7076b2c945",
+        "416784f7855bf1c68f12edfc00e3cc0694a9944aca80bbf653f42c3396ba78de",
+        "d6e3125f78e5595c0ae3600428227a91e3a3833de83494c9498a8dc56a299908",
+        "39309e62e23bb0c6280d9d2a66e03014d24485767fbbb147c7660d3c2e236e74",
+        "5e78c8fe1ef29877e4fd9560be12586ebcc69c0e8eb61f63525f7b44cb0fa5e0",
+        "4060416fb0ee9f85e2cdc5e0f3bfaa4a16832157123921fad0f301262b5633e1",
+        "a9db8b8acf16469a7313da15d9484ec2e4a89c835e9019a9bd3cdf28a9b030a4",
+        "70570761b8495e130aa34d1d8e00c240f936dd04216680558fb9ab59ed4a0ded",
+        "b908e0e24e78bbdb129818bec873b321c8bc31636964e1780fa60dd08b796217",
+        "6ea4c0efb11c73b73b2c93f0b07ef95d37abd47b49e5796ebe5722d48795e709",
+        "f6da07b4ad791cf1832e51a5bac6174e003ec3e1242ef3557cf27b87b6b9da36",
+        "26709da6034baccc4590b8e7d8ec17e343a2ff5aa1d574ca11b163c687c28903",
+    ]
+    let want_rs: [str; 16] = [
+        "d274c6a434d1595394ff2c8f654f944c46e9bf345a17be9451f88710052f5b24",
+        "3c9f77f891b9351f619a454be165c60192497dce2ec5c4dea5fc112d9afa78dd",
+        "d4d3aab827e19298045537d9c62aac32a49297b0fabf38fc3bbf02aa9c55348a",
+        "dbc63b9752d48b0a6f3d62033df784848b638a5f5aef56de26e54f336f3752d4",
+        "92c0906d08b12d064cba6061f371a71819e8113fe069a6291d4628ed74165ad7",
+        "b3512d468f809572acd9d66dce68c4742212ed686d197d2f6c404fd8ad5e3618",
+        "ac4b431c185e427d17de6e3b9db786942ebb9be8f16670268e16ebb1740e5358",
+        "2e1acfe3c966844102c4ffa8bdb96ec97ac5ba4ea00bfeebb5cbe816018a3415",
+        "1b1ba1f0efa836fb43da11750c972c0dcac3977600e71c6d1660160ef46c9bcc",
+        "4b55386dad593d47cab0d2143d068068d16aa64173492f022459756e311b653b",
+        "796fe688e192804ca08b58f3ef60b65a1ce3221c40e3a0752239ef20ac035dd9",
+        "2adabbda26b6bb2c4e2d1df647cd9acf34d6a8deb40130609ce87802fc4557b8",
+        "4f40a740860f4d1e8a88600160620dd981dcae22972d34fa36cd892f1e0a3dda",
+        "0e20dc66012ec434e8ad44ec023556b1321afd3f26e16f3f6e25c0ded4622029",
+        "968205b09ab0adf36c7fd5fdcbb6cfb197917d89a438653f26cd30d3f7fd8153",
+        "3b53f8b59919d650716b757c228fc8787e288604b66f48bb4eb68520add63116",
+    ]
+    let want_ss: [str; 16] = [
+        "62b305380a403da49eb41d7c92a35f85e13f81754301e2b9d023801d9b680908",
+        "22084ef1d61a69139977f188adf41da3edb7cc49ae08c941480fe8e8558e8367",
+        "6b4e71c87a9631a7f246690e57251591f5cfd99222277471c2d91c7da12bc584",
+        "33b5785d8dbf1b65965ec0f8608f342eae6bb30ebcaf86635f600a0afc20f794",
+        "14b2a09035fa7586c61924dd8620d3499ae23820b9158fd12c19bedf78f10493",
+        "5a21da74344b46d29bfaf2ff0eadd17241a70ecc71dbdc772e183f81d60dbbbe",
+        "796fb1ece56247e07809792f1a27ebbf174d2e0d6f38acd9fb21af0546dfb0ee",
+        "4ea7db1c00811023cf98b07e5f601822c79be41ae98f604e092eb9f619096cb0",
+        "33394fd901743dee9d421711e5971b9eadf5f1b262ded6b5c052d7a0a883729d",
+        "2addb876f5e7679088bca6088b393b21127e80f25ad081f720099e73ad6f2ae9",
+        "7d462c4843a6cb6a5161c31ca3dccf663e1d1e795b2acd652334be03024c8e96",
+        "603bfbeb1203d37436bfe2e6a80131fd1ae2ee7a4cfcaf6bc37da5fe9f1dd8ee",
+        "51d178b1390221a2b3fe1eaaa92f9654df8b54e43d6d65c9b4b8a7ace5bfcfa9",
+        "1c121d96caba510b25ffd7ae89f642eaee68cc85fa769066e23014185adac823",
+        "6a697190dfbaee4b2447108349b5f7a51dcbd179ea172013559af0d3c1949b39",
+        "048ecb2e87cd5a81cbc6dde817db095ed9a6ce40e70dbe6d037833223c15b432",
+    ]
+    let want_vs: [u8; 16] = [27u8, 28u8, 27u8, 28u8, 28u8, 28u8, 27u8, 28u8, 27u8, 28u8, 28u8, 28u8, 28u8, 27u8, 28u8, 27u8]
+
+    for i in 0..16 {
+        let priv_key: [u8; 32] = hex32_c(keys[i])?
+        let dig: [u8; 32] = hex32_c(digests[i])?
+        let sig: Signature = sign_digest(priv_key, dig)?
+        assert std.enc.hex_32(sig.r) == want_rs[i]
+        assert std.enc.hex_32(sig.s) == want_ss[i]
+        assert sig.v == want_vs[i]
+        let expected_addr: Address = address_from_private_key(priv_key)?
+        assert recover_address(dig, sig)? == expected_addr
+    }
+}
+
+priv fn tape_limb(mut t: std.Tape) -> u64 {
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    lo | (hi << 32)
+}
+
+test "seeded fuzz: U256 field identities and wire parsers never panic on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    // 1. Random field arithmetic distributivity & inverse check
+    let a: U256 = U256 { d: [tape_limb(mut t), tape_limb(mut t), tape_limb(mut t), tape_limb(mut t) & 0x7FFF_FFFF_FFFF_FFFFu64] }
+    let b: U256 = U256 { d: [tape_limb(mut t), tape_limb(mut t), tape_limb(mut t), tape_limb(mut t) & 0x7FFF_FFFF_FFFF_FFFFu64] }
+    let c: U256 = U256 { d: [tape_limb(mut t), tape_limb(mut t), tape_limb(mut t), tape_limb(mut t) & 0x7FFF_FFFF_FFFF_FFFFu64] }
+    assert fe_mul(a, fe_add(b, c)) == fe_add(fe_mul(a, b), fe_mul(a, c))
+    assert fe_sub(fe_add(a, b), b) == a
+
+    // 2. Arbitrary bytes fed to all public wire parsers never panic
+    let n: u64 = t.pick(96)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        buf.push_byte(t.pick(128).to_u8())
+    }
+    let s: str = buf.to_str() ?? ""
+    let _ = try parse_canonical_u64(s)
+    let _ = try Address.from_hex(s)
+    let _ = try Signature.from_hex(s)
+    let _ = try parse_nonce_hex(s)
+    let _ = try decode_payment_required_json(s)
+    let _ = try decode_payment_payload_json(s)
+    let _ = try decode_settlement_json(s)
+    let _ = try decode_payment_header(s)
+    let _ = try decode_settlement_header(s)
+    assert seed < std.u64.MAX
+}

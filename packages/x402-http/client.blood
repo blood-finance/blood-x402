@@ -66,7 +66,7 @@ pub fn fetch_with_x402(
     let x_payment_val: str = x402_core.encode_payment_header(payment)
     let retry_headers: Vec<HttpHeader> = []
     for h in req.headers {
-        if !ascii_ieq(h.name, x402_core.HEADER_X_PAYMENT) {
+        if !eq_ascii_ci(h.name, x402_core.HEADER_X_PAYMENT) {
             retry_headers.push(h.clone())
         }
     }
@@ -88,16 +88,4 @@ pub fn fetch_with_x402(
         signed_amount: payment.payload.authorization.value,
         settlement,
     }
-}
-
-priv fn ascii_ieq(a: str, b: str) -> bool {
-    let ab: [u8] = a
-    let bb: [u8] = b
-    if ab.len() != bb.len() { return false }
-    for i in 0..ab.len() {
-        let ca: u8 = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
-        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
-        if ca != cb { return false }
-    }
-    true
 }
