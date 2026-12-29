@@ -37,13 +37,24 @@ blood check
 blood lint
 blood test
 blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --ubsan
+blood test --release --asan
+blood test --fuzz 5s
 blood bench --samples 10 --min-ms 150
 ```
+
+- **Sanitizers & Fuzzing:** Clean under `--guard=underflow`, `--ubsan`, `--asan`, 16 independent Python arbitrary-precision RFC 6979 / secp256k1 vectors, and `--fuzz 5s` (**14,556 cases**, 1,204 edges, 0 failures).
+- **Mutation Testing:** Verified with [`jackrdye/blood-mutants`](https://github.com/jackrdye/blood-mutants) at **87.05% raw kill rate (168/193 viable mutants; 100% on `x402-http` and `u256.blood`, ~99% non-equivalent, 0 unviable)** across 17 focused tests.
 
 | Benchmark | Median | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
 | `x402_core.bench_header_roundtrip` | **618.9 ns/iter** | 628.2 ns/iter | 1.9 MiB | Base64 + camelCase x402 v1 JSON `X-PAYMENT` encode + decode (~1.62M headers/sec) |
 | `x402_core.bench_sign_eip3009` | **784.3 µs/iter** | 813.2 µs/iter | 1.9 MiB | Pure-Blood zero-FFI EIP-712 + RFC 6979 secp256k1 sign (~1,275 sigs/sec) |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
