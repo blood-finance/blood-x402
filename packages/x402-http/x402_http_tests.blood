@@ -323,8 +323,20 @@ test "paywall maps inconsistent success receipts to 502, malformed headers to 40
 
     let zero_val_policy: x402_core.TrustedAssetPolicy = x402_core.TrustedAssetPolicy {
         max_validity_seconds: 0,
-        ..trusted
+        ..trusted.clone()
     }
     assert (try x402_core.create_signed_payment(key, policy.requirements, zero_val_policy, 1_750_000_000, nonce))
         == .Err(x402_core.Error.AuthorizationExpired)
+
+    // 5. Offer prerequisite validation agrees with signer on timeout overflow!
+    let huge_policy: x402_core.TrustedAssetPolicy = x402_core.TrustedAssetPolicy {
+        max_validity_seconds: std.u64.MAX,
+        ..trusted
+    }
+    let ovf_req: x402_core.PaymentRequirements = x402_core.PaymentRequirements {
+        max_timeout_seconds: std.u64.MAX,
+        ..policy.requirements.clone()
+    }
+    assert (try x402_core.validate_offer_prerequisites(ovf_req, huge_policy, ovf_req.resource, 1_750_000_000))
+        == .Err(x402_core.Error.TimeoutOverflow)
 }

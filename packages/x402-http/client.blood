@@ -35,6 +35,7 @@ pub fn fetch_with_x402(
             item,
             config.asset_policy,
             req.url,
+            now_unix,
         )
         if amt_res is .Ok(amt) {
             if amt <= config.asset_policy.max_amount_atomic {

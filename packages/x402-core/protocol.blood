@@ -415,12 +415,13 @@ priv fn opt_json_str(cur: std.json.Cursor, key: str) -> str fails { Error } {
     }
 }
 
-/// Validates all signing prerequisites for a candidate offer against `policy` and `resource_url`,
-/// returning its parsed canonical atomic amount when eligible.
+/// Validates all signing prerequisites for a candidate offer against `policy`, `resource_url`,
+/// and `now_unix` (including timeout clamping and overflow check), returning its canonical atomic amount.
 pub fn validate_offer_prerequisites(
     req: PaymentRequirements,
     policy: TrustedAssetPolicy,
     resource_url: str,
+    now_unix: u64,
 ) -> u64 fails { Error } {
     if req.scheme != SCHEME_EXACT {
         fail Error.UnsupportedScheme
@@ -447,6 +448,7 @@ pub fn validate_offer_prerequisites(
     if clamped_timeout == 0 {
         fail Error.AuthorizationExpired
     }
+    let _ = now_unix.checked_add(clamped_timeout) catch { _ => fail Error.TimeoutOverflow }
     parse_canonical_u64(req.max_amount_required)?
 }
 
