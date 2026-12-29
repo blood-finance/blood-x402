@@ -127,6 +127,7 @@ test "private key and signature validation rejects zero, >= N, bad lengths, bad 
     }
 }
 
+// TEST-ONLY deterministic development private keys & RFC 6979 vectors (never use with real funds).
 test "16 independent Python secp256k1 RFC 6979 differential vectors match byte-for-byte and recover cleanly" {
     let keys: [str; 16] = [
         "e8235a10afb8ae7e3c9d75f663ae06f93eab07f6ca69fb9182097a2f44d00e59",
