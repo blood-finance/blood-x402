@@ -20,10 +20,10 @@
 
 ```sh
 # Pure offline protocol & EIP-3009 signing core (caps: [])
-blood pkg add github:blood-finance/blood-x402@v0.1.0 --path packages/x402-core
+blood pkg add github:blood-finance/blood-x402@v0.1.0 --path packages/x402-core --name x402_core
 
 # HTTP 402 paywall middleware & spend-capped client
-blood pkg add github:blood-finance/blood-x402@v0.1.0 --path packages/x402-http
+blood pkg add github:blood-finance/blood-x402@v0.1.0 --path packages/x402-http --name x402_http
 ```
 
 ## Verification & Benchmarks
