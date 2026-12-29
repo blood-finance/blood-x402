@@ -1,20 +1,20 @@
 # `blood-x402`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) with a pure-Blood secp256k1 implementation that has **not** undergone constant-time or cryptographic audit (and Blood's `secp256k1` scalar multiplication uses variable-time double-and-add; local key copies are best-effort zeroized). Do **not** use with real mainnet funds or production private keys.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) with a pure-Blood secp256k1 implementation that uses variable-time double-and-add scalar multiplication and best-effort local buffer zeroization. Amounts use `u64` atomic units (EIP-3009 EOA signatures with `v ∈ {27, 28}`; smart-wallet ERC-1271/6492 is out of scope for `v0.1.0`). Do **not** use with real mainnet funds or production private keys.
 
-**`blood-x402`** is an HTTP 402 ([x402 v1](https://github.com/coinbase/x402)) agentic stablecoin payment SDK written in [Blood](https://github.com/anomalyco/blood), split strictly along Blood's compile-time capability boundary:
+**`blood-x402`** is an HTTP 402 ([x402 v1](https://github.com/coinbase/x402)) agentic stablecoin payment SDK written in [Blood](https://github.com/anomalyco/blood), split cleanly along Blood's compile-time capability boundary:
 
 | Workspace Member | Capabilities (`package.blood`) | Purpose |
 | :--- | :--- | :--- |
-| **`x402_core`** | **`caps: []` (ZERO capabilities, ZERO FFI)** | EIP-712 domain & struct hashing, EIP-3009 USDC `TransferWithAuthorization` signing (RFC 6979 low-S, exact `HALF_N`, strict `v ∈ {27, 28}`) & `ecrecover`, official x402 v1 camelCase JSON + Base64 header codecs, and `TrustedAssetPolicy` enforcement |
-| **`x402_http`** | `caps: [.Net, .Clock]` (`x402_core` dep granted `caps: []`) | Server-side `402 Payment Required` paywall middleware (`502` on facilitator transport errors), swappable `Facilitator`, `HttpTransport`, and `OfflineSigner` services, and spend-capped autonomous agent client (`fetch_with_x402` returning `FetchOutcome`) |
+| **`x402_core`** | **`caps: []` (ZERO capabilities, ZERO FFI)** | EIP-712 domain & struct hashing, EIP-3009 USDC `TransferWithAuthorization` signing (RFC 6979 low-S, exact `HALF_N`, strict `v ∈ {27, 28}`) & `ecrecover`, official x402 v1 camelCase JSON + Base64 header codecs, and `TrustedAssetPolicy` validation |
+| **`x402_http`** | `caps: [.Net, .Clock]` (`x402_core` dep granted `caps: []`) | Server-side `402 Payment Required` paywall middleware (`400` on malformed headers, `502` on facilitator outages or inconsistent `success: true` receipts), swappable `Facilitator`, `HttpTransport`, and `OfflineSigner` services, and per-request spend-capped agent client (`fetch_with_x402` returning `FetchOutcome`) |
 
 ## Security & Protocol Properties
 
-- **Compile-time signer isolation:** `x402_core` declares `caps: []`, `x402_http` grants `Dep { name: "x402_core", ..., caps: [] }`, and `fetch_with_x402` delegates signing through the `OfflineSigner` service so raw private-key bytes never need to enter `.Net`-capable client code.
-- **Trusted asset & domain pinning (`TrustedAssetPolicy`):** The client refuses offers whose `network`, `asset` contract, `extra.name`, `extra.version`, or `resource` do not match the caller's pinned policy, clamps `maxTimeoutSeconds` to `max_validity_seconds`, and scans all offers in `accepts[]` to select a valid offer within `max_amount_atomic`.
-- **Canonical x402 v1 wire compatibility:** Uses official camelCase JSON keys (`x402Version`, `maxAmountRequired`, `payTo`, `maxTimeoutSeconds`, nested `extra: { name, version }`, `validAfter`, `validBefore`, `transaction`, optional `errorReason`) and canonical decimal integer parsing (`^(0|[1-9][0-9]*)$`).
-- **No production mock facilitator:** Local verification facilitators live strictly inside test modules (`priv layer TestOnlyFacilitator`), never in production exports.
+- **Capability-free signing core + signer separation:** `x402_core` declares `caps: []` and `x402_http` grants `Dep { name: "x402_core", ..., caps: [] }`. `fetch_with_x402` accepts an `OfflineSigner` service rather than raw private keys (integrators are responsible for ensuring their `OfflineSigner` layer performs no network/disk I/O).
+- **Per-request trusted asset & domain pinning (`TrustedAssetPolicy`):** The client refuses offers whose `network`, `asset` contract, `extra.name`, `extra.version`, `resource`, `payTo`, or positive validity window do not satisfy the pinned policy, tolerates non-EVM offers in mixed-network `accepts[]` lists (e.g. Solana `extra.feePayer`), and scans all eligible offers to pick the first within the per-request `max_amount_atomic` spend cap. Callers implementing looping agents should also enforce a cumulative session budget and inspect `FetchOutcome.settlement`.
+- **Safe paywall settlement handling:** `serve_paywalled` returns `400` on malformed `X-PAYMENT`, attaches `X-PAYMENT-RESPONSE` on failed settlements, verifies `settlement.payer == authorization.from`, `settlement.network == policy.requirements.network`, and a valid 32-byte `0x` transaction hash before invoking `on_paid`, and maps any inconsistent `success: true` receipt or facilitator transport error to `502 Bad Gateway` (never `402`) to prevent double-charging. Note: `serve_paywalled` settles before invoking `on_paid`.
+- **Canonical x402 v1 wire compatibility:** Official camelCase JSON keys, strict single-document JSON parsing (rejecting trailing garbage), canonical decimal integer parsing (`^(0|[1-9][0-9]*)$`), and zero production mock facilitators (`priv layer TestOnlyFacilitator` lives only in tests).
 
 ## Install
 
@@ -28,7 +28,7 @@ blood pkg add github:blood-finance/blood-x402@v0.1.0 --path packages/x402-http
 
 ## Verification & Benchmarks
 
-Verified byte-for-byte against independent Ethereum EIP-712 & EIP-3009 golden vectors (Hardhat account #0 `0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266`, Base Mainnet USDC domain separator, RFC 6979 `(r, s, v)`, exact `SECP256K1_HALF_N` low-S boundary, and `ecrecover`), plus adversarial tests for asset substitution, domain spoofing, multi-offer selection, expiry margins, and `502` facilitator transport failures.
+Verified byte-for-byte against independent Ethereum EIP-712 & EIP-3009 golden vectors (Hardhat account #0 `0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266`, Base Mainnet USDC domain separator, RFC 6979 `(r, s, v)`, exact `SECP256K1_HALF_N` low-S boundary, and `ecrecover`), plus adversarial tests for payer/network/tx-hash receipt inconsistencies, mixed-network challenges, trailing JSON rejection, asset substitution, and `400`/`502` HTTP semantics.
 
 Measured on Apple Silicon (`macos-arm64`, Blood `0.0.26`, `-O3`):
 

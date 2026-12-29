@@ -184,8 +184,20 @@ pub fn encode_payment_required_json(r: PaymentRequiredResponse) -> str {
     out.to_str() ?? "{}"
 }
 
+/// Verifies that `json_str` contains strictly one valid RFC 8259 JSON document with no trailing garbage.
+priv fn ensure_single_json_doc(json_str: str) fails { Error } {
+    let cur: std.json.Cursor = std.json.Cursor.new(json_str)
+    cur.skip_value() catch { _ => fail Error.InvalidJson }
+    let extra: Option<std.json.Cursor> = cur.next_doc() catch { _ => fail Error.InvalidJson }
+    if extra.is_some() {
+        fail Error.InvalidJson
+    }
+}
+
 /// Decodes a canonical x402 v1 camelCase `402 Payment Required` JSON body.
+/// Tolerates non-EVM offers in `accepts[]` whose `extra` omits `name`/`version` (e.g. Solana `feePayer`).
 pub fn decode_payment_required_json(json_str: str) -> PaymentRequiredResponse fails { Error } {
+    ensure_single_json_doc(json_str)?
     let cur: std.json.Cursor = std.json.Cursor.new(json_str)
     let v_cur: std.json.Cursor = cur.field("x402Version") catch { _ => fail Error.InvalidJson }
     let x402_version: u64 = v_cur.as_u64() catch { _ => fail Error.InvalidJson }
@@ -216,9 +228,15 @@ pub fn decode_payment_required_json(json_str: str) -> PaymentRequiredResponse fa
         let mt_cur: std.json.Cursor = item.field("maxTimeoutSeconds") catch { _ => fail Error.InvalidJson }
         let max_timeout_seconds: u64 = mt_cur.as_u64() catch { _ => fail Error.InvalidJson }
         let asset: str = req_json_str(item, "asset")?
-        let extra_cur: std.json.Cursor = item.field("extra") catch { _ => fail Error.InvalidJson }
-        let extra_name: str = req_json_str(extra_cur, "name")?
-        let extra_version: str = req_json_str(extra_cur, "version")?
+        let extra_name: str = ""
+        let extra_version: str = ""
+        let extra_opt: Option<std.json.Cursor> = item.opt_field("extra") catch { _ => fail Error.InvalidJson }
+        if extra_opt is .Some(extra_cur) {
+            if (try extra_cur.as_null()).is_err() {
+                extra_name = opt_json_str(extra_cur, "name")?
+                extra_version = opt_json_str(extra_cur, "version")?
+            }
+        }
         accepts.push(PaymentRequirements {
             scheme,
             network,
@@ -264,6 +282,7 @@ pub fn encode_payment_payload_json(p: PaymentPayload) -> str {
 
 /// Decodes a canonical x402 v1 camelCase `PaymentPayload` JSON string.
 pub fn decode_payment_payload_json(json_str: str) -> PaymentPayload fails { Error } {
+    ensure_single_json_doc(json_str)?
     let cur: std.json.Cursor = std.json.Cursor.new(json_str)
     let v_cur: std.json.Cursor = cur.field("x402Version") catch { _ => fail Error.InvalidJson }
     let x402_version: u64 = v_cur.as_u64() catch { _ => fail Error.InvalidJson }
@@ -317,6 +336,7 @@ pub fn encode_settlement_json(s: SettlementResponse) -> str {
 
 /// Decodes a canonical x402 v1 `SettlementResponse` JSON string.
 pub fn decode_settlement_json(json_str: str) -> SettlementResponse fails { Error } {
+    ensure_single_json_doc(json_str)?
     let cur: std.json.Cursor = std.json.Cursor.new(json_str)
     let s_cur: std.json.Cursor = cur.field("success") catch { _ => fail Error.InvalidJson }
     let success: bool = s_cur.as_bool() catch { _ => fail Error.InvalidJson }
@@ -395,6 +415,41 @@ priv fn opt_json_str(cur: std.json.Cursor, key: str) -> str fails { Error } {
     }
 }
 
+/// Validates all signing prerequisites for a candidate offer against `policy` and `resource_url`,
+/// returning its parsed canonical atomic amount when eligible.
+pub fn validate_offer_prerequisites(
+    req: PaymentRequirements,
+    policy: TrustedAssetPolicy,
+    resource_url: str,
+) -> u64 fails { Error } {
+    if req.scheme != SCHEME_EXACT {
+        fail Error.UnsupportedScheme
+    }
+    if req.network != policy.network {
+        fail Error.NetworkMismatch
+    }
+    if req.resource != resource_url {
+        fail Error.DomainMismatch
+    }
+    let asset_addr: Address = Address.from_hex(req.asset)?
+    if asset_addr != policy.domain.verifying_contract {
+        fail Error.AssetMismatch
+    }
+    if req.extra.name != policy.domain.name || req.extra.version != policy.domain.version {
+        fail Error.DomainMismatch
+    }
+    let _ = Address.from_hex(req.pay_to)?
+    let clamped_timeout: u64 = if req.max_timeout_seconds > policy.max_validity_seconds {
+        policy.max_validity_seconds
+    } else {
+        req.max_timeout_seconds
+    }
+    if clamped_timeout == 0 {
+        fail Error.AuthorizationExpired
+    }
+    parse_canonical_u64(req.max_amount_required)?
+}
+
 /// Builds and signs a complete x402 v1 `PaymentPayload` offline (`caps: []`) strictly bound to
 /// a caller-trusted `TrustedAssetPolicy` (asset contract, chain ID, EIP-712 domain, spend cap, and max lifetime).
 pub fn create_signed_payment(
@@ -424,13 +479,14 @@ pub fn create_signed_payment(
     let from_addr: Address = address_from_private_key(priv_key)?
     let to_addr: Address = Address.from_hex(req.pay_to)?
 
-    // Clamp server-requested timeout strictly to `policy.max_validity_seconds`; fail on overflow!
+    // Clamp server-requested timeout strictly to `policy.max_validity_seconds`; reject 0 and overflow!
     let clamped_timeout: u64 = if req.max_timeout_seconds > policy.max_validity_seconds {
         policy.max_validity_seconds
-    } else if req.max_timeout_seconds == 0 {
-        fail Error.AuthorizationExpired
     } else {
         req.max_timeout_seconds
+    }
+    if clamped_timeout == 0 {
+        fail Error.AuthorizationExpired
     }
     let valid_after: u64 = if now_unix > 60 { now_unix - 60 } else { 0 }
     let valid_before: u64 = now_unix.checked_add(clamped_timeout) catch { _ => fail Error.TimeoutOverflow }

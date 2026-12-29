@@ -21,12 +21,33 @@ pub fn payment_required_response(policy: PaywallPolicy, reason: str) -> HttpResp
     }
 }
 
+priv fn is_valid_tx_hash(tx: str) -> bool {
+    let b: [u8] = tx
+    if b.len() != 66 || b[0] != '0' || b[1] != 'x' {
+        return false
+    }
+    for i in 2..66 {
+        if std.enc.hex_nibble(b[i]).is_none() {
+            return false
+        }
+    }
+    true
+}
+
 /// Server-side x402 v1 paywall middleware:
-/// 1. Missing or malformed `X-PAYMENT` header -> `402 Payment Required`.
-/// 2. Verifies & settles via `Facilitator`:
-///    - Definitive payment rejection (`Core`, `FacilitatorRejected`, `ReplayDetected`) -> `402 Payment Required`.
-///    - Infrastructure/transport failure (`TransportFailed`) -> `502 Bad Gateway` (never disguised as a 402 retry!).
-/// 3. Invokes `on_paid(payer)` and ALWAYS attaches `X-PAYMENT-RESPONSE` settlement receipt header.
+/// 1. Missing `X-PAYMENT` header -> `402 Payment Required`.
+/// 2. Malformed `X-PAYMENT` header -> `400 Bad Request` (per x402 v1 HTTP transport spec).
+/// 3. Settles via `Facilitator`:
+///    - Definitive payment rejection (`Core`, `FacilitatorRejected`, `ReplayDetected`, or `settlement.success == false`)
+///      -> `402 Payment Required` (attaching `X-PAYMENT-RESPONSE` failure receipt when returned by facilitator).
+///    - Infrastructure/transport failure (`TransportFailed`) -> `502 Bad Gateway` with safe fixed JSON error.
+///    - Inconsistent `success == true` receipt (network mismatch, payer mismatch vs `authorization.from`,
+///      or missing/malformed 32-byte `0x` transaction hash) -> `502 Bad Gateway` (NEVER `402` to avoid double-charge!),
+///      attaching `X-PAYMENT-RESPONSE` for reconciliation.
+/// 4. Invokes `on_paid(payer)` and attaches `X-PAYMENT-RESPONSE` settlement receipt header.
+///
+/// Note: settles before invoking `on_paid`; callers requiring settle-after-serve semantics should
+/// run `Facilitator.verify` before handler execution and `Facilitator.settle` on handler success.
 pub fn serve_paywalled(
     req: HttpRequest,
     policy: PaywallPolicy,
@@ -37,8 +58,25 @@ pub fn serve_paywalled(
         .Some(v) => v
         .None => return payment_required_response(policy, "Payment required")
     }
-    let payment: x402_core.PaymentPayload = x402_core.decode_payment_header(raw_hdr) catch {
-        e => return payment_required_response(policy, "Invalid X-PAYMENT header: $e")
+    let payment: x402_core.PaymentPayload = match try x402_core.decode_payment_header(raw_hdr) {
+        .Ok(p) => p
+        .Err(_) => {
+            return HttpResponse {
+                status: 400u16,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+                body: "{\"error\":\"Malformed X-PAYMENT header\"}",
+            }
+        }
+    }
+    let expected_payer: x402_core.Address = match try x402_core.Address.from_hex(payment.payload.authorization.from) {
+        .Ok(a) => a
+        .Err(_) => {
+            return HttpResponse {
+                status: 400u16,
+                headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
+                body: "{\"error\":\"Malformed authorization payer address\"}",
+            }
+        }
     }
     let settlement: x402_core.SettlementResponse = Facilitator.settle(
         payment,
@@ -46,23 +84,51 @@ pub fn serve_paywalled(
         policy.domain,
         now_unix,
     ) catch {
-        HttpError.TransportFailed(msg) => {
+        HttpError.TransportFailed(_) => {
             return HttpResponse {
                 status: 502u16,
                 headers: [HttpHeader { name: "Content-Type", value: "application/json" }],
-                body: "{\"error\":\"Facilitator unavailable: $msg\"}",
+                body: "{\"error\":\"Facilitator unavailable\"}",
             }
         }
-        e => return payment_required_response(policy, "Payment rejected: $e")
+        HttpError.Core(_) | HttpError.FacilitatorRejected(_) | HttpError.ReplayDetected | HttpError.NoAcceptableRequirement => {
+            return payment_required_response(policy, "Payment rejected")
+        }
     }
-    if !settlement.success || settlement.network != policy.requirements.network {
-        return payment_required_response(policy, "Payment settlement rejected")
-    }
-    let payer: x402_core.Address = x402_core.Address.from_hex(settlement.payer) catch {
-        e => return payment_required_response(policy, "Invalid payer returned by facilitator: $e")
-    }
-    let resp: HttpResponse = on_paid(payer)
     let receipt_b64: str = x402_core.encode_settlement_header(settlement)
+    if !settlement.success {
+        let reason: str = if settlement.error_reason.is_empty() {
+            "Payment settlement rejected"
+        } else {
+            settlement.error_reason.clone()
+        }
+        let base_402: HttpResponse = payment_required_response(policy, reason)
+        let hdrs: Vec<HttpHeader> = base_402.headers.clone()
+        hdrs.push(HttpHeader { name: x402_core.HEADER_X_PAYMENT_RESPONSE, value: receipt_b64 })
+        return HttpResponse {
+            status: 402u16,
+            headers: hdrs,
+            body: base_402.body.clone(),
+        }
+    }
+    // Receipt claims `success == true`: any inconsistency MUST return 502 (NEVER 402) to prevent double-charging!
+    let settled_payer_res: Result<x402_core.Address, x402_core.Error> = try x402_core.Address.from_hex(settlement.payer)
+    let payer_matches: bool = match settled_payer_res {
+        .Ok(p) => p == expected_payer
+        .Err(_) => false
+    }
+    if settlement.network != policy.requirements.network || !payer_matches || !is_valid_tx_hash(settlement.transaction) {
+        return HttpResponse {
+            status: 502u16,
+            headers: [
+                HttpHeader { name: "Content-Type", value: "application/json" },
+                HttpHeader { name: x402_core.HEADER_X_PAYMENT_RESPONSE, value: receipt_b64 },
+            ],
+            body: "{\"error\":\"Inconsistent facilitator settlement receipt\"}",
+        }
+    }
+
+    let resp: HttpResponse = on_paid(expected_payer)
     let headers: Vec<HttpHeader> = resp.headers.clone()
     headers.push(HttpHeader { name: x402_core.HEADER_X_PAYMENT_RESPONSE, value: receipt_b64 })
     HttpResponse {

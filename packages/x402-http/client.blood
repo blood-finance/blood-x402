@@ -1,6 +1,6 @@
 namespace x402_http
 
-/// Configuration for a spend-capped autonomous x402 v1 client bound strictly to a `TrustedAssetPolicy`.
+/// Configuration for a per-request spend-capped autonomous x402 v1 client bound strictly to a `TrustedAssetPolicy`.
 @derive(Eq, Show)
 pub struct AgentClientConfig {
     pub asset_policy: x402_core.TrustedAssetPolicy
@@ -8,12 +8,12 @@ pub struct AgentClientConfig {
 
 /// Sends an HTTP request through `HttpTransport`; on `402 Payment Required`:
 /// 1. Decodes canonical x402 v1 camelCase JSON (`accepts` bounded to `MAX_ACCEPT_OFFERS`).
-/// 2. Scans ALL offers matching `scheme == "exact"`, `network`, `resource == req.url`,
-///    trusted `asset`, trusted EIP-712 `extra`, AND `amount <= max_amount_atomic`
-///    (so an expensive first offer never blocks an affordable secondary offer!).
-/// 3. Delegates signing to `OfflineSigner` (private key never enters `.Net`-capable client code!).
-/// 4. Retries with `X-PAYMENT` and returns `FetchOutcome` preserving any `X-PAYMENT-RESPONSE` receipt
-///    and signed nonce regardless of application status code.
+/// 2. Scans ALL offers passing `validate_offer_prerequisites` (matching scheme, network, resource,
+///    trusted asset & EIP-712 domain, valid `payTo`, positive validity window, and canonical amount)
+///    and selects the first valid offer within `max_amount_atomic`.
+/// 3. Delegates signing to `OfflineSigner`, strips any prior `X-PAYMENT` header, and retries.
+/// 4. Returns `FetchOutcome` preserving any decoded `X-PAYMENT-RESPONSE` receipt and signed nonce.
+///    Callers should inspect `settlement.success`, `settlement.payer`, and `settlement.network`.
 pub fn fetch_with_x402(
     req: HttpRequest,
     config: AgentClientConfig,
@@ -28,28 +28,14 @@ pub fn fetch_with_x402(
         e => fail HttpError.Core(e)
     }
 
-    // Evaluate ALL offers: prefer the first offer matching network/asset/domain/resource AND <= max_amount_atomic.
     let chosen: Option<x402_core.PaymentRequirements> = .None
     let saw_matching_asset_over_cap: bool = false
     for item in required.accepts {
-        if item.scheme != x402_core.SCHEME_EXACT || item.network != config.asset_policy.network {
-            continue
-        }
-        if item.resource != req.url {
-            continue
-        }
-        let asset_res: Result<x402_core.Address, x402_core.Error> = try x402_core.Address.from_hex(item.asset)
-        let asset_ok: bool = match asset_res {
-            .Ok(a) => a == config.asset_policy.domain.verifying_contract
-            .Err(_) => false
-        }
-        if !asset_ok
-            || item.extra.name != config.asset_policy.domain.name
-            || item.extra.version != config.asset_policy.domain.version
-        {
-            continue
-        }
-        let amt_res: Result<u64, x402_core.Error> = try x402_core.parse_canonical_u64(item.max_amount_required)
+        let amt_res: Result<u64, x402_core.Error> = try x402_core.validate_offer_prerequisites(
+            item,
+            config.asset_policy,
+            req.url,
+        )
         if amt_res is .Ok(amt) {
             if amt <= config.asset_policy.max_amount_atomic {
                 chosen = .Some(item.clone())
@@ -77,7 +63,12 @@ pub fn fetch_with_x402(
         nonce,
     )?
     let x_payment_val: str = x402_core.encode_payment_header(payment)
-    let retry_headers: Vec<HttpHeader> = req.headers.clone()
+    let retry_headers: Vec<HttpHeader> = []
+    for h in req.headers {
+        if !ascii_ieq(h.name, x402_core.HEADER_X_PAYMENT) {
+            retry_headers.push(h.clone())
+        }
+    }
     retry_headers.push(HttpHeader { name: x402_core.HEADER_X_PAYMENT, value: x_payment_val })
     let paid_req: HttpRequest = HttpRequest {
         method: req.method.clone(),
@@ -96,4 +87,16 @@ pub fn fetch_with_x402(
         signed_amount: payment.payload.authorization.value,
         settlement,
     }
+}
+
+priv fn ascii_ieq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let ca: u8 = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
 }

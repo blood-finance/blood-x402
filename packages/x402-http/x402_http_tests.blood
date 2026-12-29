@@ -194,3 +194,137 @@ test "multi-offer selects affordable secondary offer, preserves receipt on app-4
         assert res == .Err(HttpError.Core(x402_core.Error.SpendLimitExceeded))
     }
 }
+
+priv layer InconsistentFacilitator(mode: u8): Facilitator {
+    fn verify(
+        _payment: x402_core.PaymentPayload,
+        _req: x402_core.PaymentRequirements,
+        _domain: x402_core.Eip712Domain,
+        _now_unix: u64,
+    ) -> x402_core.Address fails { HttpError } {
+        fail HttpError.FacilitatorRejected("unused")
+    }
+
+    fn settle(
+        payment: x402_core.PaymentPayload,
+        req: x402_core.PaymentRequirements,
+        _domain: x402_core.Eip712Domain,
+        _now_unix: u64,
+    ) -> x402_core.SettlementResponse fails { HttpError } {
+        if mode == 1u8 {
+            // Wrong payer returned on success == true!
+            return x402_core.SettlementResponse {
+                success: true,
+                transaction: "0x1111111111111111111111111111111111111111111111111111111111111111",
+                network: req.network.clone(),
+                payer: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+                error_reason: "",
+            }
+        }
+        if mode == 2u8 {
+            // Empty transaction hash on success == true!
+            return x402_core.SettlementResponse {
+                success: true,
+                transaction: "",
+                network: req.network.clone(),
+                payer: payment.payload.authorization.from.clone(),
+                error_reason: "",
+            }
+        }
+        if mode == 3u8 {
+            // Wrong network on success == true!
+            return x402_core.SettlementResponse {
+                success: true,
+                transaction: "0x2222222222222222222222222222222222222222222222222222222222222222",
+                network: "ethereum",
+                payer: payment.payload.authorization.from.clone(),
+                error_reason: "",
+            }
+        }
+        // Definitive settlement rejection with errorReason (must return 402 + X-PAYMENT-RESPONSE!).
+        x402_core.SettlementResponse {
+            success: false,
+            transaction: "",
+            network: req.network.clone(),
+            payer: payment.payload.authorization.from.clone(),
+            error_reason: "insufficient_funds",
+        }
+    }
+}
+
+test "paywall maps inconsistent success receipts to 502, malformed headers to 400, and handles mixed-network challenges" {
+    let key: [u8; 32] = hardhat_key_0()?
+    let nonce: [u8; 32] = [0x66u8; 32]
+    let policy: PaywallPolicy = make_usdc_policy("10000")?
+    let trusted: x402_core.TrustedAssetPolicy = x402_core.TrustedAssetPolicy {
+        network: "base",
+        domain: policy.domain.clone(),
+        max_amount_atomic: 50_000,
+        max_validity_seconds: 300,
+    }
+
+    // 1. Malformed X-PAYMENT header -> 400 Bad Request (not 402).
+    provide { TestOnlyFacilitator(false) } {
+        let bad_req: HttpRequest = HttpRequest {
+            method: "GET",
+            url: policy.requirements.resource.clone(),
+            headers: [HttpHeader { name: "X-PAYMENT", value: "not-base64!!!" }],
+            body: "",
+        }
+        let resp: HttpResponse = serve_paywalled(bad_req, policy, 1_750_000_000) { _ =>
+            HttpResponse { status: 200u16, headers: [], body: "" }
+        }
+        assert resp.status == 400u16
+    }
+
+    // 2. Build a valid signed payment, then test inconsistent success receipts -> MUST return 502 (never 402 or 200)!
+    let signed: x402_core.PaymentPayload = x402_core.create_signed_payment(
+        key, policy.requirements, trusted, 1_750_000_000, nonce
+    )?
+    let paid_req: HttpRequest = HttpRequest {
+        method: "GET",
+        url: policy.requirements.resource.clone(),
+        headers: [HttpHeader { name: "X-PAYMENT", value: x402_core.encode_payment_header(signed) }],
+        body: "",
+    }
+    for mode in [1u8, 2u8, 3u8] {
+        provide { InconsistentFacilitator(mode) } {
+            let called_handler: bool = false
+            let resp: HttpResponse = serve_paywalled(paid_req, policy, 1_750_000_000) { _ =>
+                called_handler = true
+                HttpResponse { status: 200u16, headers: [], body: "" }
+            }
+            assert !called_handler
+            assert resp.status == 502u16
+            assert resp.header_value(x402_core.HEADER_X_PAYMENT_RESPONSE).is_some()
+        }
+    }
+
+    // 3. Definitive settlement failure (`success: false`) returns 402 AND attaches X-PAYMENT-RESPONSE!
+    provide { InconsistentFacilitator(4u8) } {
+        let resp: HttpResponse = serve_paywalled(paid_req, policy, 1_750_000_000) { _ =>
+            HttpResponse { status: 200u16, headers: [], body: "" }
+        }
+        assert resp.status == 402u16
+        assert resp.header_value(x402_core.HEADER_X_PAYMENT_RESPONSE).is_some()
+    }
+
+    // 4. Trailing JSON garbage rejected; mixed Base + Solana (`extra.feePayer`) challenge decoded cleanly; zero validity rejected!
+    let base_json: str = x402_core.encode_payment_required_json(x402_core.PaymentRequiredResponse {
+        x402_version: 1,
+        error: "Pay",
+        accepts: [policy.requirements.clone()],
+    })
+    assert (try x402_core.decode_payment_required_json("${base_json} garbage")) == .Err(x402_core.Error.InvalidJson)
+
+    let mixed_json: str = "{\"x402Version\":1,\"error\":\"Pay\",\"accepts\":[{\"scheme\":\"exact\",\"network\":\"solana\",\"maxAmountRequired\":\"1000\",\"resource\":\"https://api.blood-finance.dev/v1/alpha\",\"payTo\":\"SolAddr\",\"maxTimeoutSeconds\":60,\"asset\":\"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v\",\"extra\":{\"feePayer\":\"FeePayer1\"}},{\"scheme\":\"exact\",\"network\":\"base\",\"maxAmountRequired\":\"10000\",\"resource\":\"https://api.blood-finance.dev/v1/alpha\",\"payTo\":\"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\",\"maxTimeoutSeconds\":120,\"asset\":\"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913\",\"extra\":{\"name\":\"USD Coin\",\"version\":\"2\"}}]}"
+    let mixed: x402_core.PaymentRequiredResponse = x402_core.decode_payment_required_json(mixed_json)?
+    assert mixed.accepts.len() == 2
+
+    let zero_val_policy: x402_core.TrustedAssetPolicy = x402_core.TrustedAssetPolicy {
+        max_validity_seconds: 0,
+        ..trusted
+    }
+    assert (try x402_core.create_signed_payment(key, policy.requirements, zero_val_policy, 1_750_000_000, nonce))
+        == .Err(x402_core.Error.AuthorizationExpired)
+}
