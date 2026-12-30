@@ -2,7 +2,7 @@
 
 **A capability-isolated (`caps: []`) HTTP 402 (x402 v1 exact-EVM subset) agentic stablecoin payment SDK written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) with a pure-Blood secp256k1 implementation using variable-time double-and-add scalar multiplication, best-effort local buffer zeroization, and Keccak-256 / HMAC-SHA256 from Blood's unaudited `std.crypto`. Implements an exact-EVM subset of [x402 v1](https://github.com/coinbase/x402) using `u64` atomic units (EIP-3009 EOA signatures with `v ∈ {27, 28}`; smart-wallet ERC-1271/6492 and non-EVM schemes are out of scope). Do **not** use with real mainnet funds or production private keys.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`) with a pure-Blood secp256k1 implementation using variable-time double-and-add scalar multiplication, best-effort local buffer zeroization, and Keccak-256 / HMAC-SHA256 from Blood's unaudited `std.crypto`. Implements an exact-EVM subset of [x402 v1](https://github.com/coinbase/x402) using `u64` atomic units (EIP-3009 EOA signatures with `v ∈ {27, 28}`; smart-wallet ERC-1271/6492 and non-EVM schemes are out of scope). Do **not** use with real mainnet funds or production private keys.
 
 | Workspace Member | Capabilities (`package.blood`) | Purpose |
 | :--- | :--- | :--- |
@@ -11,7 +11,7 @@
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `x402_core`: `caps: []` · `x402_http`: `caps: []` (service-injected, zero FFI) |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 17/17 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
