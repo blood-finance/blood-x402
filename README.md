@@ -1,13 +1,30 @@
-# `blood-x402`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-x402 — Offline EIP-3009 USDC signer & spend-capped HTTP 402 agentic payment SDK" width="100%" />
+  </picture>
+</div>
 
-**A capability-isolated (`caps: []`) HTTP 402 (x402 v1 exact-EVM subset) agentic stablecoin payment SDK written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>Offline EIP-3009 USDC signer &amp; spend-capped HTTP 402 agentic payment SDK.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`) with a pure-Blood secp256k1 implementation using variable-time double-and-add scalar multiplication, best-effort local buffer zeroization, and Keccak-256 / HMAC-SHA256 from Blood's unaudited `std.crypto`. Implements an exact-EVM subset of [x402 v1](https://github.com/coinbase/x402) using `u64` atomic units (EIP-3009 EOA signatures with `v ∈ {27, 28}`; smart-wallet ERC-1271/6492 and non-EVM schemes are out of scope). Do **not** use with real mainnet funds or production private keys.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-88.60%25-238636?style=flat-square" alt="Mutation kill rate 88.60%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-| Workspace Member | Capabilities (`package.blood`) | Purpose |
-| :--- | :--- | :--- |
-| **`x402_core`** | **`caps: []` (zero host caps, zero FFI)** | EIP-712 domain & struct hashing, EIP-3009 USDC `TransferWithAuthorization` signing (RFC 6979 low-S, exact `HALF_N`, strict `v ∈ {27, 28}`) & `ecrecover`, x402 v1 camelCase JSON + Base64 header codecs, and `TrustedAssetPolicy` validation |
-| **`x402_http`** | **`caps: []` (service-injected, zero FFI)** | Server-side `402 Payment Required` paywall middleware (`serve_paywalled`), swappable `Facilitator`, `HttpTransport`, and `OfflineSigner` Blood services, and per-request spend-capped agent client (`fetch_with_x402` returning `FetchOutcome`). Callers provide their own host transport/clock layers at the application root. |
+<p align="center">
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Verification & Performance Scorecard
 
