@@ -1,8 +1,8 @@
 # `blood-x402`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) with a pure-Blood secp256k1 implementation using variable-time double-and-add scalar multiplication, best-effort local buffer zeroization, and Keccak-256 / HMAC-SHA256 from Blood's unaudited `std.crypto`. Implements an exact-EVM subset of [x402 v1](https://github.com/coinbase/x402) using `u64` atomic units (EIP-3009 EOA signatures with `v ∈ {27, 28}`; smart-wallet ERC-1271/6492 and non-EVM schemes are out of scope). Do **not** use with real mainnet funds or production private keys.
+**A capability-isolated (`caps: []`) HTTP 402 (x402 v1 exact-EVM subset) agentic stablecoin payment SDK written in [Blood](https://github.com/anomalyco/blood).**
 
-**`blood-x402`** is a capability-isolated HTTP 402 (x402 v1 exact-EVM subset) agentic stablecoin payment SDK written in [Blood](https://github.com/anomalyco/blood):
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`) with a pure-Blood secp256k1 implementation using variable-time double-and-add scalar multiplication, best-effort local buffer zeroization, and Keccak-256 / HMAC-SHA256 from Blood's unaudited `std.crypto`. Implements an exact-EVM subset of [x402 v1](https://github.com/coinbase/x402) using `u64` atomic units (EIP-3009 EOA signatures with `v ∈ {27, 28}`; smart-wallet ERC-1271/6492 and non-EVM schemes are out of scope). Do **not** use with real mainnet funds or production private keys.
 
 | Workspace Member | Capabilities (`package.blood`) | Purpose |
 | :--- | :--- | :--- |
@@ -36,6 +36,8 @@ blood pkg add github:blood-finance/blood-x402@v0.1.1 --path packages/x402-core -
 # HTTP 402 paywall middleware & spend-capped client (service-injected, caps: [])
 blood pkg add github:blood-finance/blood-x402@v0.1.1 --path packages/x402-http --name x402_http
 ```
+
+> Star `blood-x402` to keep zero-FFI EIP-3009 signing, spend-capped agent paywalls, and x402 v1 golden vectors handy.
 
 ## Verification & Benchmarks
 
