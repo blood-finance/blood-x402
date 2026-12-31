@@ -54,6 +54,35 @@ blood pkg add github:blood-finance/blood-x402@v0.1.1 --path packages/x402-core -
 blood pkg add github:blood-finance/blood-x402@v0.1.1 --path packages/x402-http --name x402_http
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "x402_core"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-x402"
+            tag: "v0.1.1"
+            path: "packages/x402-core"
+        }
+        caps: []
+    }
+    Dep {
+        name: "x402_http"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-x402"
+            tag: "v0.1.1"
+            path: "packages/x402-http"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map x402_core && blood map x402_http
+```
+
 > Star `blood-x402` to keep zero-FFI EIP-3009 signing, spend-capped agent paywalls, and x402 v1 golden vectors handy.
 
 ## Verification & Benchmarks
@@ -83,7 +112,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
